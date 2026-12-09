@@ -1258,6 +1258,14 @@ final class AppViewModel {
         }
     }
 
+    /// 在聊天窗口切换当前模型。改完即落盘（`settings` 派生自 `model`）。
+    func selectModel(_ name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != model else { return }
+        model = trimmed
+        statusMessage = "已切换模型 · \(trimmed)"
+    }
+
     // MARK: - 运行
 
     func start() {

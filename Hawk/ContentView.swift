@@ -172,10 +172,135 @@ private struct RunHeader: View {
                 .foregroundStyle(.tertiary)
                 .lineLimit(1)
                 .truncationMode(.middle)
+
+            ModelPickerButton(vm: vm)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .background(.bar)
+    }
+}
+
+// MARK: - 模型切换器
+
+/// 聊天窗口右上角的模型切换入口：列出本地服务返回的全部模型，点选即切换。
+private struct ModelPickerButton: View {
+    @Bindable var vm: AppViewModel
+    @State private var showingPicker = false
+    @State private var query = ""
+
+    private var filtered: [String] {
+        let keyword = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !keyword.isEmpty else { return vm.availableModels }
+        return vm.availableModels.filter { $0.localizedCaseInsensitiveContains(keyword) }
+    }
+
+    var body: some View {
+        Button {
+            showingPicker = true
+            if vm.availableModels.isEmpty { vm.refreshModels() }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "cube.box")
+                    .font(.system(size: 11))
+                Text(vm.model)
+                    .font(.system(size: 11, design: .monospaced))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 8))
+            }
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .disabled(vm.isRunning)
+        .help("切换模型")
+        .popover(isPresented: $showingPicker, arrowEdge: .bottom) {
+            pickerContent
+        }
+    }
+
+    private var pickerContent: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Text("选择模型")
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer()
+                if vm.isRefreshingModels {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                Button {
+                    vm.refreshModels()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11))
+                }
+                .buttonStyle(.borderless)
+                .disabled(vm.isRefreshingModels)
+                .help("刷新模型列表")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+
+            Divider()
+
+            if vm.availableModels.count > 8 {
+                TextField("搜索模型", text: $query)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                Divider()
+            }
+
+            if filtered.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(vm.availableModels.isEmpty ? "还没有获取到模型" : "没有匹配的模型")
+                        .font(.system(size: 12, weight: .medium))
+                    Text(vm.availableModels.isEmpty
+                         ? "确认本地服务已启动，然后点右上角刷新。"
+                         : "换个关键词试试。")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(filtered, id: \.self) { name in
+                            Button {
+                                vm.selectModel(name)
+                                showingPicker = false
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: name == vm.model ? "checkmark.circle.fill" : "circle")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(name == vm.model ? Color.accentColor : Color.secondary)
+                                    Text(name)
+                                        .font(.system(size: 12, design: .monospaced))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer(minLength: 4)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .fill(name == vm.model ? Color.accentColor.opacity(0.12) : Color.clear)
+                            )
+                        }
+                    }
+                    .padding(6)
+                }
+                .frame(maxHeight: 260)
+            }
+        }
+        .frame(width: 260)
     }
 }
 
