@@ -77,8 +77,27 @@ struct AgentTools: Sendable {
 
     let safety: SafetyGuard
     let workspace: String
+    let skills: [RegisteredSkill]
 
-    var validToolNames: Set<String> { Set(AgentTool.allCases.map(\.rawValue)) }
+    init(safety: SafetyGuard, workspace: String, skills: [RegisteredSkill] = []) {
+        self.safety = safety
+        self.workspace = workspace
+        self.skills = skills
+    }
+
+    var validToolNames: Set<String> {
+        var names = Set(AgentTool.allCases.map(\.rawValue))
+        if skills.isEmpty { names.remove(AgentTool.skill.rawValue) }
+        return names
+    }
+
+    var schemas: [[String: Any]] {
+        Self.schemas(for: skills)
+    }
+
+    func schemas(includeSkills: Bool) -> [[String: Any]] {
+        Self.schemas(for: includeSkills ? skills : [])
+    }
 
     // MARK: - 判定
 
@@ -86,6 +105,13 @@ struct AgentTools: Sendable {
         let arguments = invocation.arguments
 
         switch invocation.tool {
+        case .skill:
+            let id = arguments["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard let skill = skills.first(where: { $0.id == id }) else {
+                return .ready(.failure("ERROR: 未找到 Skill ID「\(id)」。只能加载本轮已注册的 Skill。"))
+            }
+            return .ready(.ok(skill.toolOutput))
+
         case .listDir:
             return .ready(listDirectory(path: arguments["path"]?.stringValue ?? "."))
 
@@ -566,8 +592,58 @@ struct AgentTools: Sendable {
 
     // MARK: - Schema
 
-    static var schemas: [[String: Any]] {
-        [
+    static func skillSelectionSchema(for skills: [RegisteredSkill]) -> [[String: Any]] {
+        guard !skills.isEmpty else { return [] }
+        let options = ["none"] + skills.map(\.id)
+        let descriptions = skills
+            .map { "- ID: \($0.id) | 名称: \($0.name) | 适用范围: \($0.summary)" }
+            .joined(separator: "\n")
+
+        return [
+            function(
+                name: "select_skill",
+                description: """
+                这是独立的 Skill 路由阶段，不要回答用户问题。只根据当前用户请求判断是否有适用的 Skill：有则选择最匹配的精确 ID；没有则选择 none。
+
+                可用 Skill：
+                \(descriptions)
+                """,
+                properties: [
+                    "id": [
+                        "type": "string",
+                        "enum": options,
+                        "description": "选择一个最匹配的 Skill ID；没有适用项时必须选 none",
+                    ],
+                ],
+                required: ["id"]
+            ),
+        ]
+    }
+
+    static func schemas(for skills: [RegisteredSkill]) -> [[String: Any]] {
+        let skillTool: [[String: Any]] = skills.isEmpty
+            ? []
+            : [
+                function(
+                    name: AgentTool.skill.rawValue,
+                    description: """
+                    加载一个已注册 Skill 的完整指令。当任务符合某个尚未加载的 Skill 时，必须先用该工具加载，再按正文完成请求。若上下文已包含该 Skill 的成功加载结果，不要重复调用。只允许使用下面列表中的精确 ID；不要用 read_file 读取 SKILL.md，也不要自行拼路径。
+
+                    可用 Skill：
+                    \(skills.map { "- ID: \($0.id) | 名称: \($0.name) | 说明: \($0.summary)" }.joined(separator: "\n"))
+                    """,
+                    properties: [
+                        "id": [
+                            "type": "string",
+                            "enum": skills.map(\.id),
+                            "description": "必须是上方列表中的精确 Skill ID",
+                        ],
+                    ],
+                    required: ["id"]
+                ),
+            ]
+
+        return skillTool + [
             function(
                 name: AgentTool.readFile.rawValue,
                 description: "读取 workspace 内文件，或用户已授权附件文件的带行号内容。改动文件前必须先读。",

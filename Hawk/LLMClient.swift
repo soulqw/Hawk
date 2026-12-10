@@ -6,11 +6,24 @@ enum StreamDelta: Sendable {
     case toolCall(index: Int, id: String?, name: String?, argumentsFragment: String?)
 }
 
+enum ModelToolChoice: String, Sendable {
+    case automatic = "auto"
+    case required = "required"
+}
+
+protocol StreamingChatClient: Sendable {
+    func streamChat(
+        messages: [ChatMessage],
+        tools: [[String: Any]]?,
+        toolChoice: ModelToolChoice
+    ) -> AsyncThrowingStream<StreamDelta, Error>
+}
+
 /// 任意 OpenAI 兼容服务的客户端。
 ///
 /// 只依赖 `/v1/chat/completions` 与 `/v1/models` 两个事实标准接口，
 /// 因此换 Ollama / LM Studio / llama.cpp / vLLM / 云端 API 都只是改一个地址。
-struct LLMClient: Sendable {
+struct LLMClient: StreamingChatClient, Sendable {
     var baseURL: String
     var apiKey: String
     var model: String
@@ -57,11 +70,20 @@ struct LLMClient: Sendable {
 
     // MARK: - 流式对话
 
-    func streamChat(messages: [ChatMessage], tools: [[String: Any]]?) -> AsyncThrowingStream<StreamDelta, Error> {
+    func streamChat(
+        messages: [ChatMessage],
+        tools: [[String: Any]]?,
+        toolChoice: ModelToolChoice
+    ) -> AsyncThrowingStream<StreamDelta, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    try await performStream(messages: messages, tools: tools, continuation: continuation)
+                    try await performStream(
+                        messages,
+                        tools: tools,
+                        toolChoice: toolChoice,
+                        continuation: continuation
+                    )
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
@@ -72,8 +94,9 @@ struct LLMClient: Sendable {
     }
 
     private func performStream(
-        messages: [ChatMessage],
+_ messages: [ChatMessage],
         tools: [[String: Any]]?,
+        toolChoice: ModelToolChoice,
         continuation: AsyncThrowingStream<StreamDelta, Error>.Continuation
     ) async throws {
         guard let url = URL(string: normalizedBase + "/chat/completions") else {
@@ -88,7 +111,7 @@ struct LLMClient: Sendable {
         ]
         if let tools, !tools.isEmpty {
             body["tools"] = tools
-            body["tool_choice"] = "auto"
+            body["tool_choice"] = toolChoice.rawValue
         }
 
         var request = URLRequest(url: url)

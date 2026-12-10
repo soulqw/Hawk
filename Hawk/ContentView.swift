@@ -20,48 +20,26 @@ struct ContentView: View {
             mainColumn
         }
         .sheet(isPresented: $showingSettings) {
-            NavigationStack {
+            ModalSheet(title: "设置", onClose: { showingSettings = false }) {
                 SettingsView(vm: vm)
-                    .frame(minWidth: 560, minHeight: 620)
-                    .toolbar {
-                        ToolbarItem(placement: .primaryAction) {
-                            Button("完成") { showingSettings = false }
-                        }
-                    }
             }
+            .frame(minWidth: 560, minHeight: 620)
         }
         .sheet(isPresented: $showingLogs) {
-            NavigationStack {
+            ModalSheet(title: "运行日志", onClose: { showingLogs = false }) {
                 LogCenterView(vm: vm)
-                    .frame(minWidth: 760, minHeight: 620)
-                    .toolbar {
-                        ToolbarItem(placement: .primaryAction) {
-                            Button("完成") { showingLogs = false }
-                        }
-                    }
             }
+            .frame(minWidth: 760, minHeight: 620)
         }
         .sheet(isPresented: $showingSkills) {
-            NavigationStack {
-                SkillsView(vm: vm)
-                    .frame(minWidth: 860, minHeight: 620)
-                    .toolbar {
-                        ToolbarItem(placement: .primaryAction) {
-                            Button("完成") { showingSkills = false }
-                        }
-                    }
-            }
+            SkillsView(vm: vm)
+                .frame(minWidth: 720, minHeight: 560)
         }
         .sheet(isPresented: $showingContext) {
-            NavigationStack {
+            ModalSheet(title: "上下文管理", onClose: { showingContext = false }) {
                 ContextView(vm: vm)
-                    .frame(minWidth: 640, minHeight: 620)
-                    .toolbar {
-                        ToolbarItem(placement: .primaryAction) {
-                            Button("完成") { showingContext = false }
-                        }
-                    }
             }
+            .frame(minWidth: 640, minHeight: 620)
         }
         .sheet(
             item: Binding(
@@ -136,6 +114,48 @@ struct ContentView: View {
         }
         .navigationTitle("本地模型客户端")
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+// MARK: - 通用弹窗外框
+
+/// 所有弹窗统一走这里：顶部固定一条标题栏，右上角永远有一个可按的关闭按钮，
+/// 不依赖 sheet 里的 toolbar（在 sheet 中不可靠），保证任何弹窗都能被关闭。
+struct ModalSheet<Content: View>: View {
+    let title: String
+    let onClose: () -> Void
+    let content: Content
+
+    init(title: String, onClose: @escaping () -> Void, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.onClose = onClose
+        self.content = content()
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer(minLength: 8)
+                Button(action: onClose) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 14))
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("关闭")
+                .keyboardShortcut(.cancelAction)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(.bar)
+
+            Divider()
+
+            content
+        }
     }
 }
 

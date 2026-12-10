@@ -140,6 +140,7 @@ enum ToolDialect: String, CaseIterable, Sendable, Identifiable {
 // MARK: - 工具定义
 
 enum AgentTool: String, CaseIterable, Sendable, Identifiable, Codable {
+    case skill = "skill"
     case listDir = "list_dir"
     case readFile = "read_file"
     case editFile = "edit_file"
@@ -153,12 +154,13 @@ enum AgentTool: String, CaseIterable, Sendable, Identifiable, Codable {
     var isMutating: Bool {
         switch self {
         case .writeFile, .editFile, .runCommand: return true
-        case .listDir, .readFile, .search: return false
+        case .skill, .listDir, .readFile, .search: return false
         }
     }
 
     var displayName: String {
         switch self {
+        case .skill: return "加载 Skill"
         case .listDir: return "列目录"
         case .readFile: return "读文件"
         case .editFile: return "改动代码"
@@ -170,6 +172,7 @@ enum AgentTool: String, CaseIterable, Sendable, Identifiable, Codable {
 
     var symbolName: String {
         switch self {
+        case .skill: return "sparkles"
         case .listDir: return "folder"
         case .readFile: return "doc.text"
         case .editFile: return "pencil.and.outline"
@@ -191,6 +194,8 @@ struct ToolInvocation: Identifiable, Equatable, Sendable {
     /// 一行摘要，给卡片标题用。
     var summary: String {
         switch tool {
+        case .skill:
+            return arguments["id"]?.stringValue ?? ""
         case .readFile, .writeFile, .editFile:
             return arguments["path"]?.stringValue ?? ""
         case .listDir:
@@ -200,6 +205,36 @@ struct ToolInvocation: Identifiable, Equatable, Sendable {
         case .runCommand:
             return arguments["command"]?.stringValue ?? ""
         }
+    }
+}
+
+/// 已发现并解析的 Skill。模型只通过稳定 ID 选择，不能向加载器传入任意路径。
+struct RegisteredSkill: Identifiable, Equatable, Sendable {
+    let id: String
+    let name: String
+    let path: String
+    let source: String
+    let summary: String
+    let content: String
+    let instructions: String
+    let supportingFiles: [String]
+
+    var toolOutput: String {
+        let files = supportingFiles.isEmpty
+            ? "辅助文件：无"
+            : "辅助文件（相对基础目录）：\n" + supportingFiles.map { "- \($0)" }.joined(separator: "\n")
+        return """
+        Skill 已加载。
+        ID：\(id)
+        名称：\(name)
+        基础目录：\(path)
+
+        --- SKILL.md 正文开始 ---
+        \(instructions)
+        --- SKILL.md 正文结束 ---
+
+        \(files)
+        """
     }
 }
 

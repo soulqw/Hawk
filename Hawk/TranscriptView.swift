@@ -539,6 +539,11 @@ struct ToolCard: View {
             RoundedRectangle(cornerRadius: 8)
                 .strokeBorder(borderColor, lineWidth: 1)
         )
+        .onAppear {
+            if run.tool == .readFile, run.summary.hasSuffix("SKILL.md") {
+                expanded = true
+            }
+        }
     }
 
     private var header: some View {

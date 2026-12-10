@@ -40,6 +40,111 @@ enum ToolCallRecovery {
         return keywordCalls(in: text, validTools: validTools)
     }
 
+    /// Local models sometimes emit a registered Skill ID as the function name.
+    /// Normalize that dialect to the real `skill(id:)` tool rather than rejecting it.
+    static func extractSkillAliases(from content: String, skillIDs: Set<String>) -> [Recovered] {
+        let text = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !skillIDs.isEmpty else { return [] }
+
+        for block in fencedBlocks(in: text) {
+            let calls = skillAliases(in: block, skillIDs: skillIDs)
+            if !calls.isEmpty { return calls }
+        }
+        return skillAliases(in: text, skillIDs: skillIDs)
+    }
+
+    /// 识别「看起来是工具调用、但工具名不在可用列表里」的输出。
+    ///
+    /// 本地模型经常凭空发明工具（典型例子：把 Skill 名当成工具，输出
+    /// `{"name": "translate", "arguments": {...}}`）。这类内容既不是合法调用，
+    /// 也不该被当成最终答案——否则会被当作答复展示，并作为 history 回灌，导致模型反复模仿。
+    /// 返回那个非法的工具名，交给上层回灌纠偏；没有则返回 nil。
+    static func unknownToolCall(in content: String, validTools: Set<String>) -> String? {
+        let text = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+
+        for block in fencedBlocks(in: text) {
+            if let name = declaredUnknownTool(in: block, validTools: validTools) { return name }
+        }
+        return declaredUnknownTool(in: text, validTools: validTools)
+    }
+
+    private static func declaredUnknownTool(in text: String, validTools: Set<String>) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let whole = JSONValue.parse(trimmed), let name = unknownName(in: whole, validTools: validTools) {
+            return name
+        }
+
+        for candidate in balancedObjects(in: text) {
+            guard let parsed = JSONValue.parse(candidate) else { continue }
+            if let name = unknownName(in: parsed, validTools: validTools) { return name }
+        }
+        return nil
+    }
+
+    private static func unknownName(in value: JSONValue, validTools: Set<String>) -> String? {
+        let items: [JSONValue]
+        if case .array(let array) = value { items = array } else { items = [value] }
+
+        for item in items {
+            guard case .object(let dict) = item else { continue }
+
+            var rawName: String?
+            for key in nameKeys {
+                if let candidate = dict[key]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !candidate.isEmpty {
+                    rawName = candidate
+                    break
+                }
+            }
+            guard let name = rawName else { continue }
+
+            // 必须同时带参数键，才更像一次「调用」而非普通 JSON 数据。
+            let hasArguments = argumentKeys.contains { dict[$0] != nil }
+            guard hasArguments else { continue }
+
+            if !validTools.contains(name) { return name }
+        }
+        return nil
+    }
+
+    private static func skillAliases(in text: String, skillIDs: Set<String>) -> [Recovered] {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let whole = JSONValue.parse(trimmed) {
+            let found = collectSkillAliases(whole, skillIDs: skillIDs)
+            if !found.isEmpty { return found }
+        }
+
+        for candidate in balancedObjects(in: text) {
+            guard let parsed = JSONValue.parse(candidate) else { continue }
+            let found = collectSkillAliases(parsed, skillIDs: skillIDs)
+            if !found.isEmpty { return found }
+        }
+        return []
+    }
+
+    private static func collectSkillAliases(_ value: JSONValue, skillIDs: Set<String>) -> [Recovered] {
+        if case .array(let items) = value {
+            return items.flatMap { collectSkillAliases($0, skillIDs: skillIDs) }
+        }
+        guard case .object(let dict) = value else { return [] }
+
+        for key in nameKeys {
+            guard let name = dict[key]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  skillIDs.contains(name) else {
+                continue
+            }
+            return [
+                Recovered(
+                    tool: .skill,
+                    arguments: .object(["id": .string(name)])
+                ),
+            ]
+        }
+        return []
+    }
+
     // MARK: - 花括号配平扫描
 
     private static func scan(_ text: String, validTools: Set<String>) -> [Recovered] {

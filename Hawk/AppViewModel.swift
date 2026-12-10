@@ -64,24 +64,6 @@ struct AuthorizedItem: Identifiable, Equatable, Sendable {
     var name: String { (path as NSString).lastPathComponent }
 }
 
-struct RegisteredSkill: Identifiable, Equatable, Sendable {
-    let id: String
-    let name: String
-    let path: String
-    let source: String
-    let summary: String
-    let content: String
-
-    init(name: String, path: String, source: String, summary: String, content: String) {
-        self.name = name
-        self.path = path
-        self.source = source
-        self.summary = summary
-        self.content = content
-        self.id = path
-    }
-}
-
 struct SkillMountStatus: Identifiable, Equatable, Sendable {
     let id: String
     let title: String
@@ -209,6 +191,14 @@ final class AppViewModel {
     private var activeAuthorizedItems: [AuthorizedItem] = []
     /// 本轮用户显式附加的目标路径（不含技能目录等运行时权限）。
     private var userTaskAuthorizedItems: [AuthorizedItem] = []
+    /// 上一次技能扫描的指纹，用于避免重复打点。
+    private var lastSkillScanSignature: String?
+    /// 本轮实际提供给 skill 工具的技能目录快照。
+    private var currentTurnSkills: [RegisteredSkill] = []
+    private var currentTurnTriggeredSkillIDs = Set<String>()
+    private var didLogCurrentTurnSkillRate = false
+    private var currentTurnHistoryPolicy = "常规上下文"
+    private var currentTurnHistoryRoundCount: Int?
 
     init() {
         apply(AppViewModel.loadStoredSettings())
@@ -402,7 +392,9 @@ final class AppViewModel {
         var messages: [ChatMessage] = []
         for pair in pairs {
             messages.append(.user(pair.user))
-            if !pair.assistant.isEmpty {
+            // 跳过形如工具调用的 JSON 历史：那是一次失败的调用尝试，不是有效答复，
+            // 留在上下文里会让模型在后续问题上继续模仿同一条错误输出。
+            if !pair.assistant.isEmpty, !Self.looksLikeToolCallJSON(pair.assistant) {
                 messages.append(.assistant(pair.assistant))
             }
         }
@@ -594,54 +586,69 @@ final class AppViewModel {
         return blocks.joined(separator: "\n\n")
     }
 
-    /// 技能索引：只给名称、说明和路径。细节让模型按需 read_file，避免一次性灌满上下文。
-    private func loadSkillIndexBlock() -> String {
-        guard !availableSkills.isEmpty else { return "" }
-
-        let lines = availableSkills.prefix(40).map { skill -> String in
-            let summary = skill.summary.count > 120
-                ? String(skill.summary.prefix(120)) + "…"
-                : skill.summary
-            let skillFile = (skill.path as NSString).appendingPathComponent("SKILL.md")
-            return "- \(skill.name)：\(summary)\n  路径：\(skillFile)"
-        }
-
-        return """
-        [可用 Skill 索引]
-        下面是当前会话已挂载的专家流程。当任务与某个 Skill 相关时，先用 read_file 读取它的 SKILL.md，再按其中步骤执行。
-        \(lines.joined(separator: "\n"))
-        """
-    }
-
-    /// 会话启动装载块：记忆 + 技能索引。上下文（历史轮次）走独立通道。
+    /// 会话启动装载块只包含记忆。Skill 目录通过 `skill` 工具 schema 按需提供，正文由工具回传。
     private func buildBootstrap() -> String {
-        var sections: [String] = []
-
         let memory = loadMemoryBlock()
-        if !memory.isEmpty {
-            sections.append(
-                """
-                [记忆]
-                以下是本项目 / 全局的长期约束与偏好，在不与用户当前指令冲突的前提下遵守。
+        guard !memory.isEmpty else { return "" }
+        return """
+        [记忆]
+        以下是本项目 / 全局的长期约束与偏好，在不与用户当前指令冲突的前提下遵守。
 
-                \(memory)
-                """
-            )
-        }
-
-        let skills = loadSkillIndexBlock()
-        if !skills.isEmpty { sections.append(skills) }
-
-        return sections.joined(separator: "\n\n")
+        \(memory)
+        """
     }
 
     /// 启动装载概览，供顶栏状态与上下文面板展示。
     var bootstrapSummary: String {
-        let turns = contextHistory.filter { $0.role == "user" }.count
-        return "记忆 \(loadedMemoryFiles.count) 项 · 技能 \(availableSkills.count) 个 · 上下文 \(turns) 轮"
+        let turns = currentTurnHistoryRoundCount ?? contextHistory.filter { $0.role == "user" }.count
+        return "记忆 \(loadedMemoryFiles.count) 项 · 技能 \(injectedSkills.count) 个 · 上下文 \(turns) 轮"
     }
 
-    /// 工作区之外的技能目录需要显式授权，模型才能 read_file 到 SKILL.md。
+    /// 限制每轮向模型公开的 Skill 数量，避免工具 schema 过大。
+    private var injectedSkills: [RegisteredSkill] {
+        Array(availableSkills.prefix(40))
+    }
+
+    private static func referencesPriorAnswer(_ task: String) -> Bool {
+        let normalizedTask = task.lowercased().filter { !$0.isWhitespace }
+        let references = [
+            "上面的回答", "上面回答", "刚才的回答", "刚才那段", "刚才的内容",
+            "前面的回答", "前面说的", "基于上一个回答", "上一条回答",
+            "你刚刚说的", "前面那个", "上文", "刚才", "之前提到",
+            "这个", "这段", "这句话", "它",
+        ]
+        return references.contains { normalizedTask.contains($0) }
+    }
+
+    /// 记录提供给模型的 Skill 工具目录；正文只有 skill(id) 成功时才进入对话。
+    private func bootstrapLogNotice() -> String {
+        var lines = ["会话启动装载：\(bootstrapSummary)"]
+        lines.append("Skill 加载方式：模型先独立选择 ID，客户端校验并加载正文；不通过 read_file 加载")
+        lines.append("历史上下文策略：\(currentTurnHistoryPolicy)")
+
+        let memories = loadedMemoryFiles
+        if memories.isEmpty {
+            lines.append("记忆：无")
+        } else {
+            lines.append("记忆：")
+            for memory in memories {
+                lines.append("· [\(memory.title)] \(memory.path)")
+            }
+        }
+
+        lines.append("本轮提供给模型的 Skill 目录（命中以路由选择且客户端成功加载正文为准）：")
+        if injectedSkills.isEmpty {
+            lines.append("· 无（检查技能库目录与 {(workspace)/.hawk/skills}）")
+        } else {
+            for skill in injectedSkills {
+                lines.append("· ID=\(skill.id)；[\(skill.source)] \(skill.name)：\(skill.summary)")
+            }
+        }
+
+        return lines.joined(separator: "\n")
+    }
+
+    /// 为本轮已注册的 Skill 提供辅助文件读取权限；正文由 skill 工具加载。
     private var skillReadableRoots: [String] {
         var roots = [resolvedSkillsLibraryPath]
         roots.append(contentsOf: customSkillPaths)
@@ -734,6 +741,37 @@ final class AppViewModel {
             return $0.source.localizedStandardCompare($1.source) == .orderedAscending
         }
         isRefreshingSkills = false
+
+        logSkillScan()
+    }
+
+    /// 技能「遍历」打点：把本次扫描命中的技能（来源 / 名称 / 路径）记录到运行日志。
+    /// 只在结果发生变化时打点，避免反复触发刷新时刷屏。
+    private func logSkillScan() {
+        let signature = availableSkills
+            .map { "\($0.source)|\($0.name)|\($0.path)" }
+            .joined(separator: "\n")
+        guard signature != lastSkillScanSignature else { return }
+        lastSkillScanSignature = signature
+
+        let roots = defaultSkillRoots()
+            .map { "\($0.1)：\($0.0)" }
+            .joined(separator: "；")
+        let custom = customSkillPaths.isEmpty ? "" : "\n自定义引用：\(customSkillPaths.joined(separator: "；"))"
+
+        guard !availableSkills.isEmpty else {
+            transcript.append(.notice("技能扫描：未发现任何 Skill。扫描目录 → \(roots)\(custom)"))
+            touch()
+            return
+        }
+
+        var lines = ["技能扫描：发现 \(availableSkills.count) 个 Skill",
+                     "扫描目录 → \(roots)\(custom)"]
+        for skill in availableSkills {
+            lines.append("· [\(skill.source)] \(skill.name) → \(skill.path)")
+        }
+        transcript.append(.notice(lines.joined(separator: "\n")))
+        touch()
     }
 
     func chooseCustomSkill() {
@@ -1145,36 +1183,67 @@ final class AppViewModel {
 
     private func scanSkills() -> [RegisteredSkill] {
         let roots = defaultSkillRoots()
-        var items: [RegisteredSkill] = []
-        var seen = Set<String>()
-
+        var discovered: [RegisteredSkill] = []
         for (path, source) in roots {
-            for skill in discoverSkills(in: path, source: source) where seen.insert(skill.path).inserted {
-                items.append(skill)
-            }
+            discovered.append(contentsOf: discoverSkills(in: path, source: source))
         }
-
         for path in customSkillPaths {
-            for skill in discoverSkills(in: path, source: "自定义") where seen.insert(skill.path).inserted {
-                items.append(skill)
-            }
+            discovered.append(contentsOf: discoverSkills(in: path, source: "自定义"))
         }
 
-        return items
+        var seenPaths = Set<String>()
+        let uniqueSkills = discovered.filter {
+            seenPaths.insert(URL(fileURLWithPath: $0.path).standardizedFileURL.path).inserted
+        }
+        let countsByID = Dictionary(grouping: uniqueSkills, by: \.id).mapValues(\.count)
+        var usedIDs = Set<String>()
+
+        return uniqueSkills.map { skill in
+            var id = skill.id
+            if (countsByID[skill.id] ?? 0) > 1 {
+                id += "-\(Self.skillPathSuffix(skill.path))"
+            }
+            var uniqueID = id
+            var duplicateIndex = 2
+            while usedIDs.contains(uniqueID) {
+                uniqueID = "\(id)-\(duplicateIndex)"
+                duplicateIndex += 1
+            }
+            usedIDs.insert(uniqueID)
+
+            guard uniqueID != skill.id else { return skill }
+            return RegisteredSkill(
+                id: uniqueID,
+                name: skill.name,
+                path: skill.path,
+                source: skill.source,
+                summary: skill.summary,
+                content: skill.content,
+                instructions: skill.instructions,
+                supportingFiles: skill.supportingFiles
+            )
+        }
+    }
+
+    private static func skillPathSuffix(_ path: String) -> String {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in URL(fileURLWithPath: path).standardizedFileURL.path.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1_099_511_628_211
+        }
+        return String(hash, radix: 16).suffix(8).description
     }
 
     private func defaultSkillRoots() -> [(String, String)] {
+        // 客户端只承认自己的技能库目录（用户可指定）与当前工作区内的项目技能目录，
+        // 不再依赖任何外部应用（如 Trae）的固定安装路径。
         var roots: [(String, String)] = [
-            ("/Users/george/.trae/builtin/scopes/a96d0c21/f3d4aadb/trae/default/skills", "内置"),
-            ("/Users/george/.trae/builtin_skills", "Trae"),
-            ("/Users/george/.trae/skills", "用户"),
             (resolvedSkillsLibraryPath, "技能库"),
         ]
 
         let workspace = workspacePath.trimmingCharacters(in: .whitespacesAndNewlines)
         if !workspace.isEmpty {
             roots.append(((workspace as NSString).appendingPathComponent(".hawk/skills"), "项目"))
-            roots.append(((workspace as NSString).appendingPathComponent(".trae/skills"), "项目"))
         }
         return roots
     }
@@ -1184,49 +1253,140 @@ final class AppViewModel {
         var isDirectory: ObjCBool = false
         guard fm.fileExists(atPath: root, isDirectory: &isDirectory), isDirectory.boolValue else { return [] }
 
+        let rootURL = URL(fileURLWithPath: root, isDirectory: true)
         var candidates: [String] = []
-        let rootSkill = (root as NSString).appendingPathComponent("SKILL.md")
-        if fm.fileExists(atPath: rootSkill) {
-            candidates.append(root)
+        if fm.fileExists(atPath: rootURL.appendingPathComponent("SKILL.md").path) {
+            candidates.append(rootURL.path)
         }
 
-        guard let children = try? fm.contentsOfDirectory(atPath: root) else {
-            return candidates.compactMap { loadSkill(at: $0, source: source) }
-        }
-
-        for child in children {
-            let childPath = (root as NSString).appendingPathComponent(child)
-            var childIsDirectory: ObjCBool = false
-            guard fm.fileExists(atPath: childPath, isDirectory: &childIsDirectory), childIsDirectory.boolValue else { continue }
-            if fm.fileExists(atPath: (childPath as NSString).appendingPathComponent("SKILL.md")) {
-                candidates.append(childPath)
+        if let enumerator = fm.enumerator(
+            at: rootURL,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles, .skipsPackageDescendants]
+        ) {
+            for case let url as URL in enumerator {
+                let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                if values?.isSymbolicLink == true {
+                    if values?.isDirectory == true { enumerator.skipDescendants() }
+                    continue
+                }
+                if values?.isDirectory == true {
+                    if fm.fileExists(atPath: url.appendingPathComponent("SKILL.md").path) {
+                        candidates.append(url.path)
+                    }
+                }
             }
         }
 
-        return candidates.compactMap { loadSkill(at: $0, source: source) }
+        return candidates.sorted().compactMap { loadSkill(at: $0, source: source) }
     }
 
     private func loadSkill(at directoryPath: String, source: String) -> RegisteredSkill? {
         let filePath = (directoryPath as NSString).appendingPathComponent("SKILL.md")
         guard let content = try? String(contentsOfFile: filePath, encoding: .utf8) else { return nil }
 
-        let lines = content.components(separatedBy: .newlines)
+        // Skill ID 由目录名决定；frontmatter 的 name/description 负责展示和语义匹配。
+        let metadata = Self.parseFrontmatter(content)
+
+        let lines = metadata.body.components(separatedBy: .newlines)
         let titleLine = lines.first(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("#") })
         let title = titleLine?
             .replacingOccurrences(of: "#", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let summary = lines.first {
+        let fallbackSummary = lines.first {
             let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
             return !trimmed.isEmpty && !trimmed.hasPrefix("#")
-        }?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "暂无说明"
+        }?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let directoryName = URL(fileURLWithPath: directoryPath).lastPathComponent
+        let name = metadata.name?.isEmpty == false
+            ? metadata.name!
+            : (title?.isEmpty == false ? title! : directoryName)
+        let summary = metadata.description?.isEmpty == false
+            ? metadata.description!
+            : (fallbackSummary ?? "暂无说明")
 
         return RegisteredSkill(
-            name: title?.isEmpty == false ? title! : (directoryPath as NSString).lastPathComponent,
+            id: directoryName,
+            name: name,
             path: directoryPath,
             source: source,
             summary: summary,
-            content: content
+            content: content,
+            instructions: metadata.body,
+            supportingFiles: supportingFiles(in: directoryPath)
         )
+    }
+
+    private func supportingFiles(in directoryPath: String) -> [String] {
+        let base = URL(fileURLWithPath: directoryPath, isDirectory: true)
+            .standardizedFileURL.path
+        guard let enumerator = FileManager.default.enumerator(
+            at: URL(fileURLWithPath: base, isDirectory: true),
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles, .skipsPackageDescendants]
+        ) else {
+            return []
+        }
+
+        var files: [String] = []
+        for case let url as URL in enumerator {
+            let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            if values?.isSymbolicLink == true {
+                if values?.isDirectory == true { enumerator.skipDescendants() }
+                continue
+            }
+            guard values?.isDirectory != true, url.lastPathComponent != "SKILL.md" else { continue }
+            let path = url.standardizedFileURL.path
+            guard path.hasPrefix(base + "/") else { continue }
+            files.append(String(path.dropFirst(base.count + 1)))
+        }
+
+        return files.sorted().prefix(10).map { $0 }
+    }
+
+    /// 解析 SKILL.md 顶部的 YAML frontmatter：取出 name / description，并返回正文。
+    ///
+    /// frontmatter 约定为首尾各一行 `---`。这里做的是轻量解析，只认单行的 `key: value`，
+    /// 足够覆盖 Skill 描述这类简单字段，不引入额外依赖。
+    static func parseFrontmatter(
+        _ content: String
+    ) -> (name: String?, description: String?, body: String) {
+        let normalized = content.replacingOccurrences(of: "\r\n", with: "\n")
+        let lines = normalized.components(separatedBy: "\n")
+
+        guard let first = lines.first,
+              first.trimmingCharacters(in: .whitespaces) == "---" else {
+            return (nil, nil, content)
+        }
+
+        var closingIndex: Int?
+        for index in 1..<lines.count where lines[index].trimmingCharacters(in: .whitespaces) == "---" {
+            closingIndex = index
+            break
+        }
+        guard let closing = closingIndex else { return (nil, nil, content) }
+
+        var name: String?
+        var description: String?
+        for line in lines[1..<closing] {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard let separator = trimmed.firstIndex(of: ":") else { continue }
+            let key = String(trimmed[trimmed.startIndex..<separator])
+                .trimmingCharacters(in: .whitespaces)
+                .lowercased()
+            let value = String(trimmed[trimmed.index(after: separator)...])
+                .trimmingCharacters(in: .whitespaces)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            switch key {
+            case "name": name = value
+            case "description": description = value
+            default: break
+            }
+        }
+
+        let body = lines[(closing + 1)...].joined(separator: "\n")
+        return (name, description, body)
     }
 
     func refreshModels() {
@@ -1281,6 +1441,13 @@ final class AppViewModel {
             return
         }
 
+        // 每次任务开始都重新扫描，保证新加/更新的 Skill 能立即进入本轮索引。
+        refreshSkills()
+        currentTurnSkills = injectedSkills
+        currentTurnTriggeredSkillIDs.removeAll()
+        didLogCurrentTurnSkillRate = false
+        currentTurnHistoryRoundCount = nil
+
         // 用户附件是「任务目标路径」，与运行时权限快照分开记录，避免把技能目录误当成用户指定路径。
         userTaskAuthorizedItems = authorizedItems
         var runtimeItems = authorizedItems
@@ -1293,9 +1460,17 @@ final class AppViewModel {
             $0.path.localizedStandardCompare($1.path) == .orderedAscending
         }
 
-        // 历史上下文要在写入本轮消息之前算好，避免把本轮提问也当成历史。
-        let history = contextHistory
-        // 会话启动装载：记忆 + 技能索引（上下文走 history 通道）。
+        // 保留会话历史以支持连续对话；Skill 目录每轮通过动态工具 schema 单独提供。
+        // 用户明确引用上文时，在运行日志中标记为显式历史引用。
+        let fullHistory = contextHistory
+        let referencesPriorAnswer = Self.referencesPriorAnswer(task)
+        let history: [ChatMessage]
+        history = fullHistory
+        currentTurnHistoryPolicy = referencesPriorAnswer
+            ? "保留完整历史（用户请求明确引用上文）"
+            : "保留会话历史（模型根据最新请求和 Skill 指令作答）"
+        currentTurnHistoryRoundCount = history.filter { $0.role == "user" }.count
+        // 会话启动装载记忆；Skill 索引通过本轮动态工具 schema 提供。
         let bootstrap = buildBootstrap()
 
         let safety = SafetyGuard(
@@ -1305,7 +1480,7 @@ final class AppViewModel {
             extraDangerous: extraDangerousPatterns,
             authorizedPaths: activeAuthorizedItems.map(\.path)
         )
-        let tools = AgentTools(safety: safety, workspace: safety.root)
+        let tools = AgentTools(safety: safety, workspace: safety.root, skills: currentTurnSkills)
         let client = LLMClient(
             baseURL: resolvedBaseURL,
             apiKey: resolvedAPIKey,
@@ -1324,13 +1499,17 @@ final class AppViewModel {
             extraAllowedCommands: extraAllowedCommands,
             extraDangerousPatterns: extraDangerousPatterns
         )
-        let engine = AgentEngine(client: client, tools: tools, config: config)
+        let engine = AgentEngine(
+            client: client,
+            tools: tools,
+            config: config
+        )
 
         let effectiveTask = buildTaskForModel(task)
 
         // 像聊天一样累积：不重置转录，只在末尾追加本轮提问。
         currentTurnStart = transcript.count
-        transcript.append(.notice("会话启动装载：\(bootstrapSummary)"))
+        transcript.append(.notice(bootstrapLogNotice()))
         transcript.append(.user(task))
         persistSession()
 
@@ -1351,7 +1530,6 @@ final class AppViewModel {
             }
             return await self.perform(invocation, runID: runID, tools: tools)
         }
-
         // 放到 detached 上跑：SSE 解析与工具调度都不占主线程，界面在流式输出时依然顺滑。
         runTask = Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
@@ -1377,6 +1555,7 @@ final class AppViewModel {
         runTask?.cancel()
         runTask = nil
         denyAllPending()
+        appendCurrentTurnSkillRate()
         isRunning = false
         statusMessage = "已停止"
         runPhaseTitle = "任务已停止"
@@ -1535,6 +1714,14 @@ final class AppViewModel {
 
         case .toolFinished(let runID, let output, let status, let change):
             finishTool(runID: runID, output: output, status: status, change: change)
+            if status == .succeeded,
+               let run = transcript.compactMap({ item -> ToolRun? in
+                   guard case .tool(let value) = item.kind, value.id == runID else { return nil }
+                   return value
+               }).first,
+               run.tool == .skill {
+                currentTurnTriggeredSkillIDs.insert(run.summary)
+            }
             switch status {
             case .succeeded:
                 if let change {
@@ -1558,6 +1745,7 @@ final class AppViewModel {
 
         case .finished(let text):
             transcript.append(.summary(buildGroundedSummary(modelText: text)))
+            appendCurrentTurnSkillRate()
             streamingItemID = nil
             statusMessage = "执行完成"
             runPhaseTitle = "任务已完成"
@@ -1565,12 +1753,35 @@ final class AppViewModel {
 
         case .failed(let text):
             transcript.append(.error(text))
+            appendCurrentTurnSkillRate()
             streamingItemID = nil
             statusMessage = "执行失败"
             runPhaseTitle = "执行失败"
             runPhaseDetail = brief(text)
         }
         touch()
+    }
+
+    /// 记录本轮被模型路由选择且成功加载的 Skill 数 / 本轮可用 Skill 总数。
+    /// 这是「加载命中率」，不是模型遵循 Skill 风格的质量评分。
+    private func appendCurrentTurnSkillRate() {
+        guard !didLogCurrentTurnSkillRate else { return }
+        didLogCurrentTurnSkillRate = true
+
+        let hits = currentTurnSkills.filter { currentTurnTriggeredSkillIDs.contains($0.id) }
+        let misses = currentTurnSkills.filter { !currentTurnTriggeredSkillIDs.contains($0.id) }
+        let denominator = currentTurnSkills.count
+        let percent = denominator == 0 ? nil : Int((Double(hits.count) / Double(denominator) * 100).rounded())
+        let hitNames = hits.isEmpty ? "无" : hits.map { skill in
+            "\(skill.name)（skill 工具）"
+        }.joined(separator: "、")
+        let missNames = misses.isEmpty ? "无" : misses.map(\.name).joined(separator: "、")
+        let loadedNames = denominator == 0 ? "无" : currentTurnSkills.map(\.name).joined(separator: "、")
+        let ratio = percent.map { "\(hits.count)/\(denominator)（\($0)%）" } ?? "0/0（无 Skill 注入）"
+
+        transcript.append(.notice(
+            "本轮 Skill 命中率：\(ratio)；触发：\(hitNames)；未触发：\(missNames)；本轮可用：\(loadedNames)。命中表示模型路由选择了 Skill 且客户端成功加载正文，不代表模型完全遵循了 Skill 内容。"
+        ))
     }
 
     private func approvalDetail(for invocation: ToolInvocation, change: FileChange?) -> String {
@@ -1582,13 +1793,15 @@ final class AppViewModel {
                 return "准备修改 \(change.path)，请确认这次改动。"
             }
             return invocation.summary.isEmpty ? "准备写入文件，请确认这次改动。" : "准备修改 \(invocation.summary)，请确认这次改动。"
-        case .listDir, .readFile, .search:
+        case .skill, .listDir, .readFile, .search:
             return actionDetail(for: invocation.tool, summary: invocation.summary)
         }
     }
 
     private func actionTitle(for tool: AgentTool) -> String {
         switch tool {
+        case .skill:
+            return "正在加载 Skill 指令"
         case .listDir:
             return "正在查看项目结构"
         case .readFile:
@@ -1605,6 +1818,8 @@ final class AppViewModel {
     private func actionDetail(for tool: AgentTool, summary: String) -> String {
         let text = summary.trimmingCharacters(in: .whitespacesAndNewlines)
         switch tool {
+        case .skill:
+            return "按 Skill ID 加载：\(text)"
         case .listDir:
             return text.isEmpty ? "先了解项目目录和文件结构" : "查看目录：\(text)"
         case .readFile:
@@ -1710,6 +1925,14 @@ final class AppViewModel {
         }
 
         var sections: [String] = []
+
+        // 模型本轮的自然语言答复：这是用户最想看到的内容，必须在结果卡片里保留。
+        // 之前只要本轮有工具结果就把它整段丢掉，导致「问了问题却只看到文件列表」。
+        let answer = modelText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !answer.isEmpty, !Self.looksLikeToolCallJSON(answer) {
+            sections.append(formattedFallbackSummary(answer))
+        }
+
         if !results.isEmpty {
             sections.append("执行结果：\n" + results.joined(separator: "\n"))
         }
@@ -1720,11 +1943,30 @@ final class AppViewModel {
             sections.append("需要注意：\n" + warnings.joined(separator: "\n"))
         }
 
-        guard sections.isEmpty else { return sections.joined(separator: "\n\n") }
+        guard !sections.isEmpty else { return "本次没有采集到可确认的执行结果。" }
+        return sections.joined(separator: "\n\n")
+    }
 
-        // 没有工具结果时，保留模型最终答复；若是纯代码则自动包成代码块，避免裸文本预览。
-        let trimmed = modelText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? "本次没有采集到可确认的执行结果。" : formattedFallbackSummary(trimmed)
+    /// 判断一段文本是否只是「工具调用 JSON」——这类内容不该作为最终答复展示，
+    /// 也不该作为 assistant 历史回灌（否则模型会反复模仿，出现「上一条答案串味」）。
+    static func looksLikeToolCallJSON(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("{") || trimmed.hasPrefix("[") else { return false }
+        guard let value = JSONValue.parse(trimmed) else { return false }
+
+        let items: [JSONValue]
+        if case .array(let array) = value { items = array } else { items = [value] }
+
+        let nameKeys = ["name", "tool", "tool_name", "function"]
+        let argumentKeys = ["arguments", "parameters", "args", "input", "params"]
+
+        for item in items {
+            guard case .object(let dict) = item else { continue }
+            let hasName = nameKeys.contains { dict[$0]?.stringValue?.isEmpty == false }
+            let hasArguments = argumentKeys.contains { dict[$0] != nil }
+            if hasName && hasArguments { return true }
+        }
+        return false
     }
 
     private func extractValue(for prefix: String, in text: String) -> String? {
@@ -1801,7 +2043,7 @@ final class AppViewModel {
             extraDangerous: extraDangerousPatterns,
             authorizedPaths: activeAuthorizedItems.map(\.path)
         )
-        return AgentTools(safety: safety, workspace: safety.root)
+        return AgentTools(safety: safety, workspace: safety.root, skills: fallback.skills)
     }
 
     private func authorizationPathIfNeeded(
@@ -1895,6 +2137,8 @@ final class AppViewModel {
 
     private func requestedPath(from invocation: ToolInvocation) -> String? {
         switch invocation.tool {
+        case .skill:
+            return nil
         case .readFile, .writeFile, .editFile, .listDir:
             return invocation.arguments["path"]?.stringValue
         case .search:
