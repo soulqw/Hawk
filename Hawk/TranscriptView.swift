@@ -1,4 +1,5 @@
 import AppKit
+import MarkdownUI
 import SwiftUI
 
 // MARK: - 转录列表
@@ -221,39 +222,17 @@ private struct ResultCard: View {
         .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(tint.opacity(0.22), lineWidth: 1))
     }
 
-    @ViewBuilder
     private func textBlock(_ content: String) -> some View {
-        let paragraphs = content
-            .split(separator: "\n", omittingEmptySubsequences: false)
-            .map(String.init)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-
         VStack(alignment: .leading, spacing: 8) {
-            ForEach(Array(paragraphs.enumerated()), id: \.offset) { _, paragraph in
-                if let fileResult = parseFileResult(paragraph) {
-                    FileResultRow(action: fileResult.action, path: fileResult.path, tint: tint)
-                } else if isSectionTitle(paragraph) {
-                    Text(paragraph)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                } else if isBullet(paragraph) {
-                    HStack(alignment: .top, spacing: 8) {
-                        Circle()
-                            .fill(tint)
-                            .frame(width: 5, height: 5)
-                            .padding(.top, 6)
-                        Text(cleanBullet(paragraph))
-                            .font(.system(size: 13))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                } else {
-                    Text(paragraph)
-                        .font(.system(size: 13))
+            ForEach(ResultTextSegment.parse(content)) { segment in
+                switch segment.kind {
+                case .markdown(let markdown):
+                    Markdown(markdown)
+                        .markdownTheme(.hawk)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                case .file(let action, let path):
+                    FileResultRow(action: action, path: path, tint: tint)
                 }
             }
         }
@@ -262,26 +241,62 @@ private struct ResultCard: View {
     private func codeBlock(_ content: String, language: String?) -> some View {
         CodeBlockView(content: content, language: language)
     }
+}
 
-    private func isSectionTitle(_ text: String) -> Bool {
-        text.hasSuffix("：") && !isBullet(text)
+/// 把结果文本切成「Markdown 段落」与「可点击的文件变更行」。
+/// 前者交给 MarkdownUI 渲染，后者保留原有的「在 Finder 中定位」交互。
+private struct ResultTextSegment: Identifiable {
+    enum Kind {
+        case markdown(String)
+        case file(action: String, path: String)
     }
 
-    private func isBullet(_ text: String) -> Bool {
+    let id = UUID()
+    let kind: Kind
+
+    static func parse(_ content: String) -> [ResultTextSegment] {
+        var segments: [ResultTextSegment] = []
+        var buffer: [String] = []
+
+        func flush() {
+            let text = buffer.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            buffer.removeAll()
+            if !text.isEmpty {
+                segments.append(ResultTextSegment(kind: .markdown(text)))
+            }
+        }
+
+        for line in content.components(separatedBy: "\n") {
+            if let file = parseFileResult(line) {
+                flush()
+                segments.append(ResultTextSegment(kind: .file(action: file.action, path: file.path)))
+            } else {
+                buffer.append(isSectionTitle(line) ? "**\(line)**" : line)
+            }
+        }
+        flush()
+        return segments
+    }
+
+    private static func isSectionTitle(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        return trimmed.hasSuffix("：") && !isBullet(trimmed)
+    }
+
+    private static func isBullet(_ text: String) -> Bool {
         text.hasPrefix("- ") || text.hasPrefix("* ") || text.range(of: #"^\d+\.\s"#, options: .regularExpression) != nil
     }
 
-    private func cleanBullet(_ text: String) -> String {
+    private static func cleanBullet(_ text: String) -> String {
         if text.hasPrefix("- ") || text.hasPrefix("* ") {
             return String(text.dropFirst(2))
         }
         return text.replacingOccurrences(of: #"^\d+\.\s+"#, with: "", options: .regularExpression)
     }
 
-    private func parseFileResult(_ text: String) -> (action: String, path: String)? {
-        let cleaned = cleanBullet(text)
-        let patterns = ["已创建", "已修改"]
-        for pattern in patterns {
+    private static func parseFileResult(_ text: String) -> (action: String, path: String)? {
+        let cleaned = cleanBullet(text.trimmingCharacters(in: .whitespaces))
+        for pattern in ["已创建", "已修改"] {
             let prefix = "\(pattern)："
             if cleaned.hasPrefix(prefix) {
                 let path = String(cleaned.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -291,7 +306,6 @@ private struct ResultCard: View {
         }
         return nil
     }
-
 }
 
 private struct FileResultRow: View {
@@ -732,4 +746,23 @@ struct DiffView: View {
         case .context: return .clear
         }
     }
+}
+
+// MARK: - Markdown 主题
+
+/// 与结果卡片正文（13pt）保持一致的紧凑 Markdown 主题。
+private extension Theme {
+    static let hawk = Theme()
+        .text {
+            FontSize(13)
+            ForegroundColor(.primary)
+        }
+        .code {
+            FontFamilyVariant(.monospaced)
+            FontSize(12)
+            BackgroundColor(Color(nsColor: .controlBackgroundColor))
+        }
+        .link {
+            ForegroundColor(.accentColor)
+        }
 }

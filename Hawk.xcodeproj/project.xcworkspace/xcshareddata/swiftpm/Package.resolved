@@ -1,0 +1,33 @@
+{
+  "originHash" : "04d9e4d8045a6310349928a2f8d2e6c6fe1c41e0c952a800e312800fac9624f9",
+  "pins" : [
+    {
+      "identity" : "networkimage",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/gonzalezreal/NetworkImage",
+      "state" : {
+        "revision" : "2510f4841aae0b8fc7b87200e7da1a391416a21a",
+        "version" : "6.0.0"
+      }
+    },
+    {
+      "identity" : "swift-cmark",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/swiftlang/swift-cmark",
+      "state" : {
+        "revision" : "991649fca4c8d5368e743a1b45816d39492245d5",
+        "version" : "0.4.0"
+      }
+    },
+    {
+      "identity" : "swift-markdown-ui",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/gonzalezreal/swift-markdown-ui",
+      "state" : {
+        "revision" : "1ed4b08b6091cffffac115754f56553527e7cb8b",
+        "version" : "2.4.1"
+      }
+    }
+  ],
+  "version" : 3
+}
