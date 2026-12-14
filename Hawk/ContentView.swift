@@ -192,8 +192,6 @@ private struct RunHeader: View {
                 .foregroundStyle(.tertiary)
                 .lineLimit(1)
                 .truncationMode(.middle)
-
-            ModelPickerButton(vm: vm)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
@@ -203,11 +201,16 @@ private struct RunHeader: View {
 
 // MARK: - 模型切换器
 
-/// 聊天窗口右上角的模型切换入口：列出本地服务返回的全部模型，点选即切换。
+/// 输入框里的模型切换入口：列出本地服务返回的全部模型，点选即切换。
 private struct ModelPickerButton: View {
     @Bindable var vm: AppViewModel
     @State private var showingPicker = false
     @State private var query = ""
+
+    /// 当前服务预设名，用于拼出「Ollama / 模型名」这样的展示串。
+    private var providerName: String {
+        ProviderPreset.preset(for: vm.providerID).name
+    }
 
     private var filtered: [String] {
         let keyword = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -220,19 +223,18 @@ private struct ModelPickerButton: View {
             showingPicker = true
             if vm.availableModels.isEmpty { vm.refreshModels() }
         } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "cube.box")
-                    .font(.system(size: 11))
-                Text(vm.model)
-                    .font(.system(size: 11, design: .monospaced))
+            HStack(spacing: 5) {
+                Text("\(providerName) / \(vm.model)")
+                    .font(.system(size: 12))
                     .lineLimit(1)
                     .truncationMode(.middle)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 8))
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
             }
+            .foregroundStyle(.secondary)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
+        .buttonStyle(.plain)
         .disabled(vm.isRunning)
         .help("切换模型")
         .popover(isPresented: $showingPicker, arrowEdge: .bottom) {
@@ -337,137 +339,250 @@ private struct Composer: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            attachmentBar
-
-            ZStack(alignment: .topLeading) {
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(Color(nsColor: .controlBackgroundColor))
-
-                TextEditor(text: $vm.taskInput)
-                    .font(.system(size: 13))
-                    .scrollContentBackground(.hidden)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 8)
-
-                if vm.taskInput.isEmpty {
-                    Text("输入任何你的问题。")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.tertiary)
-                        .padding(.leading, 11)
-                        .padding(.top, 14)
-                        .allowsHitTesting(false)
-                }
-            }
-            .frame(minHeight: 64, maxHeight: 160)
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(isDropTargeted ? Color.accentColor.opacity(0.75) : Color.primary.opacity(0.12), lineWidth: isDropTargeted ? 2 : 1)
-            )
-            .overlay(alignment: .bottomLeading) {
-                    if isDropTargeted {
-                        Label("松手即可附加文件并授权模型访问", systemImage: "paperclip.circle.fill")
-                            .font(.caption)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(Capsule().fill(Color.accentColor.opacity(0.12)))
-                            .padding(10)
-                    }
-                }
-            .onDrop(of: [UTType.fileURL.identifier], isTargeted: $isDropTargeted) { providers in
-                vm.handleDroppedFileProviders(providers)
+        VStack(alignment: .leading, spacing: 6) {
+            if vm.workspacePath.isEmpty {
+                Label("先选择工作区", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
             }
 
-            HStack(spacing: 10) {
-                if vm.workspacePath.isEmpty {
-                    Label("先选择工作区", systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
-
-                Text("支持拖拽文件到输入框")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-
-                Spacer()
-
-                Text("⌘↩ 发送")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-
-                if vm.isRunning {
-                    Button("停止") { vm.stop() }
-                        .buttonStyle(.bordered)
-                }
-
-                Button("发送") { vm.start() }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(!canRun)
-            }
+            composerBox
         }
-        .padding(12)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
         .background(.bar)
     }
 
-    private var attachmentBar: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
-                Button {
-                    vm.chooseAttachments()
-                } label: {
-                    Label("选择文件", systemImage: "paperclip")
-                }
-                .buttonStyle(.bordered)
-                .disabled(vm.isRunning)
-
-                Text(vm.fileAccessSummary)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                Spacer()
+    /// 单块圆角输入容器：上方多行输入，下方「+ / 模型 / 发送」工具栏。
+    private var composerBox: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if !vm.authorizedItems.isEmpty {
+                attachmentChips
             }
 
-            if !vm.authorizedItems.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(vm.authorizedItems) { item in
-                            HStack(spacing: 6) {
-                                Image(systemName: item.isDirectory ? "folder.fill" : "doc.fill")
-                                    .foregroundStyle(item.isDirectory ? .orange : .blue)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(item.name)
-                                        .font(.caption.weight(.medium))
-                                        .lineLimit(1)
-                                    Text(item.path)
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                                Button {
-                                    vm.removeAuthorizedItem(id: item.id)
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .foregroundStyle(.tertiary)
-                                }
-                                .buttonStyle(.plain)
-                                .disabled(vm.isRunning)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                            .background(
-                                RoundedRectangle(cornerRadius: 8)
-                                    .fill(Color(nsColor: .controlBackgroundColor))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8)
-                                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-                            )
+            ChatTextEditor(
+                text: $vm.taskInput,
+                placeholder: "Ask anything, / for commands, @ for context...",
+                isEnabled: !vm.isRunning,
+                onSubmit: submit
+            )
+            .frame(minHeight: 26, maxHeight: 165)
+
+            HStack(spacing: 10) {
+                addMenu
+                ModelPickerButton(vm: vm)
+                Spacer(minLength: 8)
+                sendButton
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 14)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .strokeBorder(
+                    isDropTargeted ? Color.accentColor.opacity(0.75) : Color.primary.opacity(0.10),
+                    lineWidth: isDropTargeted ? 2 : 1
+                )
+        )
+        .overlay(alignment: .bottomLeading) {
+            if isDropTargeted {
+                Label("松手即可附加文件并授权模型访问", systemImage: "paperclip.circle.fill")
+                    .font(.caption)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(Color.accentColor.opacity(0.12)))
+                    .padding(10)
+            }
+        }
+        .onDrop(of: [UTType.fileURL.identifier], isTargeted: $isDropTargeted) { providers in
+            vm.handleDroppedFileProviders(providers)
+        }
+    }
+
+    /// 「+」入口：目前只提供文件上传，其他能力后续再扩展。
+    private var addMenu: some View {
+        Menu {
+            Button {
+                vm.chooseAttachments()
+            } label: {
+                Label("Images and files", systemImage: "photo.on.rectangle.angled")
+            }
+            .keyboardShortcut("u", modifiers: .command)
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 26, height: 26)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .disabled(vm.isRunning)
+        .help("添加图片或文件")
+    }
+
+    private var sendButton: some View {
+        Button {
+            if vm.isRunning {
+                vm.stop()
+            } else {
+                submit()
+            }
+        } label: {
+            Image(systemName: vm.isRunning ? "stop.fill" : "arrow.up")
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 28, height: 28)
+                .background(
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(vm.isRunning
+                              ? Color.red.opacity(0.85)
+                              : (canRun ? Color.accentColor : Color.secondary.opacity(0.35)))
+                )
+        }
+        .buttonStyle(.plain)
+        .disabled(!vm.isRunning && !canRun)
+        .help(vm.isRunning ? "停止" : "发送（↩ 发送 · ⇧↩ 换行）")
+    }
+
+    private func submit() {
+        guard canRun else { return }
+        vm.start()
+    }
+
+    private var attachmentChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(vm.authorizedItems) { item in
+                    HStack(spacing: 6) {
+                        Image(systemName: item.isDirectory ? "folder.fill" : "doc.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(item.isDirectory ? .orange : .blue)
+                        Text(item.name)
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                        Button {
+                            vm.removeAuthorizedItem(id: item.id)
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.tertiary)
                         }
+                        .buttonStyle(.plain)
+                        .disabled(vm.isRunning)
                     }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7)
+                            .fill(Color.primary.opacity(0.06))
+                    )
                 }
             }
         }
+    }
+}
+
+// MARK: - 多行输入框
+
+/// 多行输入框：回车发送、Shift+回车换行。
+/// 用 NSTextView 实现，才能精确拦截回车，并让占位提示与光标位置严格对齐。
+private struct ChatTextEditor: NSViewRepresentable {
+    @Binding var text: String
+    var placeholder: String
+    var isEnabled: Bool
+    var onSubmit: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView()
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.hasVerticalScroller = true
+        scrollView.autohidesScrollers = true
+
+        let textView = PlaceholderTextView()
+        textView.delegate = context.coordinator
+        textView.drawsBackground = false
+        textView.isRichText = false
+        textView.allowsUndo = true
+        textView.font = .systemFont(ofSize: 13)
+        textView.textColor = .labelColor
+        textView.insertionPointColor = .labelColor
+        textView.textContainerInset = NSSize(width: 2, height: 8)
+        textView.textContainer?.lineFragmentPadding = 0
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.minSize = NSSize(width: 0, height: 0)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.textContainer?.widthTracksTextView = true
+        textView.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
+
+        scrollView.documentView = textView
+
+        textView.string = text
+        textView.placeholder = placeholder
+        textView.onSubmit = onSubmit
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        guard let textView = scrollView.documentView as? PlaceholderTextView else { return }
+        textView.placeholder = placeholder
+        textView.onSubmit = onSubmit
+        textView.isEditable = isEnabled
+        if textView.string != text {
+            textView.string = text
+        }
+        textView.needsDisplay = true
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        private let parent: ChatTextEditor
+
+        init(_ parent: ChatTextEditor) { self.parent = parent }
+
+        func textDidChange(_ notification: Notification) {
+            guard let textView = notification.object as? NSTextView else { return }
+            parent.text = textView.string
+            textView.needsDisplay = true
+        }
+    }
+}
+
+/// 带占位提示的 NSTextView：占位文字按正文同一套排版参数绘制，保证与光标精确对齐。
+private final class PlaceholderTextView: NSTextView {
+    var placeholder: String = ""
+    var onSubmit: (() -> Void)?
+
+    override func insertNewline(_ sender: Any?) {
+        // 输入法联想/候选未确认时（如中文），回车交还系统处理。
+        if hasMarkedText() || NSEvent.modifierFlags.contains(.shift) {
+            super.insertNewline(sender)
+        } else {
+            onSubmit?()
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard string.isEmpty, !placeholder.isEmpty else { return }
+        let inset = textContainerInset
+        let padding = textContainer?.lineFragmentPadding ?? 0
+        placeholder.draw(
+            at: NSPoint(x: inset.width + padding, y: inset.height),
+            withAttributes: [
+                .font: font ?? NSFont.systemFont(ofSize: 13),
+                .foregroundColor: NSColor.placeholderTextColor,
+            ]
+        )
     }
 }
 
