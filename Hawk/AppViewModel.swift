@@ -238,6 +238,13 @@ final class AppViewModel {
         return ProviderPreset.preset(for: providerID).apiKey
     }
 
+    /// 实际发给模型服务的模型名：用户填了就用用户的，空了回退到当前预设的默认模型。
+    var resolvedModel: String {
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        return ProviderPreset.preset(for: providerID).defaultModel
+    }
+
     var extraAllowedCommands: [String] { splitLines(extraAllowedText) }
     var extraDangerousPatterns: [String] { splitLines(extraDangerousText) }
 
@@ -1484,7 +1491,7 @@ final class AppViewModel {
         let client = LLMClient(
             baseURL: resolvedBaseURL,
             apiKey: resolvedAPIKey,
-            model: model,
+            model: resolvedModel,
             timeout: timeout,
             temperature: temperature
         )
@@ -1519,7 +1526,7 @@ final class AppViewModel {
         stepIndex = 0
         stepTotal = maxSteps
         isRunning = true
-        statusMessage = "运行中 · \(model)"
+        statusMessage = "运行中 · \(resolvedModel)"
         runPhaseTitle = "正在理解你的需求"
         runPhaseDetail = "已装载 \(bootstrapSummary)，正在规划执行步骤"
         touch()

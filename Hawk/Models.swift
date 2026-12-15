@@ -463,17 +463,33 @@ struct ProviderPreset: Identifiable, Sendable, Hashable {
     var name: String
     var baseURL: String
     var apiKey: String
+    /// 切换到该预设时建议填入的模型名（空串表示不自动设置，由用户手动填或刷新列表后选）。
+    var defaultModel: String
 
     static let all: [ProviderPreset] = [
-        ProviderPreset(id: "ollama", name: "Ollama", baseURL: "http://localhost:11434/v1", apiKey: "ollama"),
-        ProviderPreset(id: "lmstudio", name: "LM Studio", baseURL: "http://localhost:1234/v1", apiKey: "lm-studio"),
-        ProviderPreset(id: "llamacpp", name: "llama.cpp", baseURL: "http://localhost:8080/v1", apiKey: "none"),
-        ProviderPreset(id: "vllm", name: "vLLM", baseURL: "http://localhost:8000/v1", apiKey: "none"),
-        ProviderPreset(id: "custom", name: "自定义 / 云端", baseURL: "http://localhost:11434/v1", apiKey: "none"),
+        // 本地服务
+        ProviderPreset(id: "ollama", name: "Ollama", baseURL: "http://localhost:11434/v1", apiKey: "ollama", defaultModel: "qwen2.5-coder:14b"),
+        ProviderPreset(id: "lmstudio", name: "LM Studio", baseURL: "http://localhost:1234/v1", apiKey: "lm-studio", defaultModel: ""),
+        ProviderPreset(id: "llamacpp", name: "llama.cpp", baseURL: "http://localhost:8080/v1", apiKey: "none", defaultModel: ""),
+        ProviderPreset(id: "vllm", name: "vLLM", baseURL: "http://localhost:8000/v1", apiKey: "none", defaultModel: ""),
+
+        // 云端订阅服务（均提供 OpenAI 兼容接口）
+        ProviderPreset(id: "openai", name: "OpenAI", baseURL: "https://api.openai.com/v1", apiKey: "", defaultModel: "gpt-4o"),
+        ProviderPreset(id: "deepseek", name: "DeepSeek", baseURL: "https://api.deepseek.com/v1", apiKey: "", defaultModel: "deepseek-chat"),
+        ProviderPreset(id: "groq", name: "Groq", baseURL: "https://api.groq.com/openai/v1", apiKey: "", defaultModel: "llama-3.3-70b-versatile"),
+        ProviderPreset(id: "openrouter", name: "OpenRouter", baseURL: "https://openrouter.ai/api/v1", apiKey: "", defaultModel: "openrouter/auto"),
+        ProviderPreset(id: "moonshot", name: "Moonshot / Kimi", baseURL: "https://api.moonshot.cn/v1", apiKey: "", defaultModel: "moonshot-v1-8k"),
+        ProviderPreset(id: "qwen", name: "Qwen / 通义千问", baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1", apiKey: "", defaultModel: "qwen-plus"),
+        ProviderPreset(id: "zhipu", name: "Zhipu / GLM", baseURL: "https://open.bigmodel.cn/api/paas/v4", apiKey: "", defaultModel: "glm-4-flash"),
+        ProviderPreset(id: "siliconflow", name: "SiliconFlow", baseURL: "https://api.siliconflow.cn/v1", apiKey: "", defaultModel: "Qwen/Qwen2.5-72B-Instruct"),
+        ProviderPreset(id: "together", name: "Together AI", baseURL: "https://api.together.xyz/v1", apiKey: "", defaultModel: "meta-llama/Llama-3.3-70B-Instruct-Turbo"),
+
+        // 兜底
+        ProviderPreset(id: "custom", name: "自定义 / 云端", baseURL: "http://localhost:11434/v1", apiKey: "none", defaultModel: ""),
     ]
 
     static func preset(for id: String) -> ProviderPreset {
-        all.first { $0.id == id } ?? all[4]
+        all.first { $0.id == id } ?? all.first { $0.id == "custom" } ?? all[all.count - 1]
     }
 }
 

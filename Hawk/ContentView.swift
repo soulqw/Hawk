@@ -224,7 +224,7 @@ private struct ModelPickerButton: View {
             if vm.availableModels.isEmpty { vm.refreshModels() }
         } label: {
             HStack(spacing: 5) {
-                Text("\(providerName) / \(vm.model)")
+                Text("\(providerName) / \(vm.resolvedModel)")
                     .font(.system(size: 12))
                     .lineLimit(1)
                     .truncationMode(.middle)
