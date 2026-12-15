@@ -53,6 +53,20 @@ struct ContentView: View {
                 onDeny: { vm.denyPending() }
             )
         }
+        .sheet(
+            isPresented: Binding(
+                get: { vm.pendingConnectProvider != nil },
+                set: { if !$0 { vm.cancelConnectProvider() } }
+            )
+        ) {
+            if let providerID = vm.pendingConnectProvider {
+                ConnectProviderSheet(
+                    providerID: providerID,
+                    onConnect: { key in vm.connectCloudProvider(apiKey: key) },
+                    onCancel: { vm.cancelConnectProvider() }
+                )
+            }
+        }
         .onChange(of: vm.settings) { _, _ in vm.saveSettings() }
         .onAppear {
             vm.refreshModels()
@@ -159,6 +173,57 @@ struct ModalSheet<Content: View>: View {
     }
 }
 
+// MARK: - 连接云端服务
+
+/// 切换到云端服务且尚未填写 API Key 时弹出的连接窗：
+/// 输入 Key → Continue 保存并刷新该服务的模型列表。
+private struct ConnectProviderSheet: View {
+    let providerID: String
+    let onConnect: (String) -> Void
+    let onCancel: () -> Void
+    @State private var apiKey = ""
+
+    private var preset: ProviderPreset { ProviderPreset.preset(for: providerID) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "key.fill")
+                    .font(.title2)
+                    .foregroundStyle(Color.accentColor)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Connect to \(preset.name)")
+                        .font(.headline)
+                    Text("Enter your \(preset.name) API Key to connect your account and use \(preset.name) models.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("\(preset.name) API Key")
+                    .font(.caption.weight(.semibold))
+                SecureField("粘贴你的 API Key", text: $apiKey)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12, design: .monospaced))
+            }
+
+            HStack {
+                Button("取消") { onCancel() }
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Continue") { onConnect(apiKey) }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(24)
+        .frame(width: 560)
+    }
+}
+
 // MARK: - 顶部状态条
 
 private struct RunHeader: View {
@@ -218,6 +283,23 @@ private struct ModelPickerButton: View {
         return vm.availableModels.filter { $0.localizedCaseInsensitiveContains(keyword) }
     }
 
+    /// 正在搜索关键词（此时不展示置顶的最近使用）。
+    private var isSearching: Bool {
+        !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// 置顶的最近使用模型（最多 3 个）。
+    private var recentItems: [RecentModel] {
+        Array(vm.recentModels.prefix(3))
+    }
+
+    /// 当前服务联动列表：排除已置顶的最近使用项，避免重复展示。
+    private var listModels: [String] {
+        guard !isSearching else { return filtered }
+        let pinned = Set(recentItems.map(\.model))
+        return filtered.filter { !pinned.contains($0) }
+    }
+
     var body: some View {
         Button {
             showingPicker = true
@@ -267,6 +349,41 @@ private struct ModelPickerButton: View {
 
             Divider()
 
+            // 服务切换：点选不同预设，联动重置模型；切到未连接的云端服务会弹出 Connect 窗。
+            HStack(spacing: 8) {
+                Text("服务")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Menu {
+                    ForEach(ProviderPreset.all) { preset in
+                        Button {
+                            vm.switchProvider(preset.id)
+                            query = ""
+                        } label: {
+                            if preset.id == vm.providerID {
+                                Label(preset.name, systemImage: "checkmark")
+                            } else {
+                                Text(preset.name)
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(providerName)
+                            .font(.system(size: 12))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+
+            Divider()
+
             if vm.availableModels.count > 8 {
                 TextField("搜索模型", text: $query)
                     .textFieldStyle(.roundedBorder)
@@ -276,12 +393,12 @@ private struct ModelPickerButton: View {
                 Divider()
             }
 
-            if filtered.isEmpty {
+            if listModels.isEmpty && (isSearching || recentItems.isEmpty) {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(vm.availableModels.isEmpty ? "还没有获取到模型" : "没有匹配的模型")
                         .font(.system(size: 12, weight: .medium))
                     Text(vm.availableModels.isEmpty
-                         ? "确认本地服务已启动，然后点右上角刷新。"
+                         ? "确认服务已连接并启动，然后点右上角刷新。"
                          : "换个关键词试试。")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
@@ -291,30 +408,30 @@ private struct ModelPickerButton: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
-                        ForEach(filtered, id: \.self) { name in
-                            Button {
+                        // 二级标题：最近使用置顶（最多 3 个）。
+                        if !isSearching, !recentItems.isEmpty {
+                            Text("Recent")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .textCase(.uppercase)
+                                .padding(.horizontal, 10)
+                                .padding(.top, 2)
+                            ForEach(recentItems) { item in
+                                recentRow(item)
+                            }
+                            Divider()
+                                .padding(.vertical, 2)
+                        }
+
+                        ForEach(listModels, id: \.self) { name in
+                            modelRow(
+                                title: name,
+                                subtitle: nil,
+                                isSelected: name == vm.model
+                            ) {
                                 vm.selectModel(name)
                                 showingPicker = false
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Image(systemName: name == vm.model ? "checkmark.circle.fill" : "circle")
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(name == vm.model ? Color.accentColor : Color.secondary)
-                                    Text(name)
-                                        .font(.system(size: 12, design: .monospaced))
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                    Spacer(minLength: 4)
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .fill(name == vm.model ? Color.accentColor.opacity(0.12) : Color.clear)
-                            )
                         }
                     }
                     .padding(6)
@@ -322,7 +439,53 @@ private struct ModelPickerButton: View {
                 .frame(maxHeight: 260)
             }
         }
-        .frame(width: 260)
+        .frame(width: 280)
+    }
+
+    /// 一行模型：勾选态 + 名称（+ 可选副标题）。
+    private func modelRow(
+        title: String,
+        subtitle: String?,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 12))
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                Text(title)
+                    .font(.system(size: 12, design: .monospaced))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                }
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(isSelected ? Color.accentColor.opacity(0.12) : Color.clear)
+        )
+    }
+
+    /// 最近使用行：跨服务时在名称后标注服务名。
+    private func recentRow(_ item: RecentModel) -> some View {
+        let isCurrent = item.model == vm.model && item.providerID == vm.providerID
+        let subtitle = item.providerID == vm.providerID
+            ? nil
+            : ProviderPreset.preset(for: item.providerID).name
+        return modelRow(title: item.model, subtitle: subtitle, isSelected: isCurrent) {
+            vm.selectRecentModel(item)
+            showingPicker = false
+        }
     }
 }
 

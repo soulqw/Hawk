@@ -25,19 +25,8 @@ struct SettingsView: View {
                 }
             }
             .onChange(of: vm.providerID) { _, newValue in
-                let preset = ProviderPreset.preset(for: newValue)
-                // 只有当当前地址为空或恰好是某个预设的默认地址时，才用新预设覆盖，
-                // 避免误改用户手动填过的自定义地址。
-                let knownBaseURLs = ProviderPreset.all.map(\.baseURL)
-                if vm.baseURL.isEmpty || knownBaseURLs.contains(vm.baseURL) {
-                    vm.baseURL = preset.baseURL
-                    vm.apiKey = preset.apiKey
-                }
-                // 模型同理：为空或属于某个预设的默认模型时，替换为新预设的默认模型。
-                let knownModels = ProviderPreset.all.map(\.defaultModel).filter { !$0.isEmpty }
-                if vm.model.isEmpty || knownModels.contains(vm.model) {
-                    vm.model = preset.defaultModel
-                }
+                // 切换预设：地址与模型跟随联动；云端服务未连接时弹出 Connect 弹窗。
+                vm.applyProviderPreset(newValue)
             }
 
             TextField("服务地址", text: $vm.baseURL, prompt: Text(ProviderPreset.preset(for: vm.providerID).baseURL))
@@ -46,14 +35,22 @@ struct SettingsView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            TextField(
-                "API Key",
-                text: $vm.apiKey,
-                prompt: Text(ProviderPreset.preset(for: vm.providerID).apiKey.isEmpty
-                             ? "粘贴你的 API Key"
-                             : ProviderPreset.preset(for: vm.providerID).apiKey)
-            )
+            HStack(spacing: 6) {
+                TextField(
+                    "API Key",
+                    text: $vm.apiKey,
+                    prompt: Text(ProviderPreset.preset(for: vm.providerID).apiKey.isEmpty
+                                 ? "粘贴你的 API Key"
+                                 : ProviderPreset.preset(for: vm.providerID).apiKey)
+                )
                 .font(.system(size: 12, design: .monospaced))
+
+                if vm.providerAPIKeys[vm.providerID] != nil {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                        .help("已连接")
+                }
+            }
             Text(apiKeyHint)
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -102,10 +99,15 @@ struct SettingsView: View {
 
     private var apiKeyHint: String {
         let preset = ProviderPreset.preset(for: vm.providerID)
-        if preset.apiKey.isEmpty {
-            return "云端服务需要在 \(preset.name) 控制台申请 API Key（留空会导致请求被拒绝）。"
+        // 本地服务：预设自带占位 Key，无需真实填写。
+        guard preset.apiKey.isEmpty else {
+            return "本地服务一般可留空或任意值。"
         }
-        return "本地服务一般可留空或任意值；云端服务请填入真实 Key。"
+        let connected = vm.providerAPIKeys[preset.id] != nil
+        if connected {
+            return "已连接 \(preset.name)，可在此修改 API Key。"
+        }
+        return "尚未连接 \(preset.name)。切换预设时会弹出连接窗口，也可直接在此粘贴 API Key。"
     }
 
     // MARK: - 运行参数

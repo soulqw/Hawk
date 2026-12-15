@@ -3,6 +3,7 @@ import Foundation
 /// 流式增量。
 enum StreamDelta: Sendable {
     case text(String)
+    case reasoning(String)
     case toolCall(index: Int, id: String?, name: String?, argumentsFragment: String?)
 }
 
@@ -103,9 +104,59 @@ _ messages: [ChatMessage],
             throw AgentError.badURL(baseURL)
         }
 
+        do {
+            try await consumeStream(
+                url: url,
+                messages: messages,
+                tools: tools,
+                toolChoice: toolChoice,
+                forceReasoning: false,
+                continuation: continuation
+            )
+        } catch let error as AgentError {
+            // 自愈：思考类模型在带 tools 时要求「有 tool_calls 的 assistant 消息」回传
+            // reasoning_content，缺失会被 400 拒绝。这里不依赖具体服务商名称或错误文案，
+            // 只要请求里确实存在这种缺字段的消息，就补齐后重试一次——覆盖任意同类模型。
+            guard case .http(let status, _) = error,
+                  status == 400,
+                  needsReasoningEcho(in: messages, carriesTools: !(tools ?? []).isEmpty) else {
+                throw error
+            }
+            try await consumeStream(
+                url: url,
+                messages: messages,
+                tools: tools,
+                toolChoice: toolChoice,
+                forceReasoning: true,
+                continuation: continuation
+            )
+        }
+    }
+
+    /// 请求里是否存在「带 `tool_calls` 但缺 `reasoning_content`」的 assistant 消息。
+    /// 存在即说明可能命中思考类模型「必须回传推理内容」的校验，值得补齐后重试一次。
+    private func needsReasoningEcho(in messages: [ChatMessage], carriesTools: Bool) -> Bool {
+        guard carriesTools else { return false }
+        return messages.contains {
+            $0.role == "assistant" && $0.reasoningContent == nil && !$0.toolCalls.isEmpty
+        }
+    }
+
+    private func consumeStream(
+        url: URL,
+        messages: [ChatMessage],
+        tools: [[String: Any]]?,
+        toolChoice: ModelToolChoice,
+        forceReasoning: Bool,
+        continuation: AsyncThrowingStream<StreamDelta, Error>.Continuation
+    ) async throws {
         var body: [String: Any] = [
             "model": model,
-            "messages": messages.map(\.wireValue),
+            "messages": wireMessages(
+                from: messages,
+                carriesTools: !(tools ?? []).isEmpty,
+                forceReasoning: forceReasoning
+            ),
             "temperature": temperature,
             "stream": true,
         ]
@@ -150,6 +201,10 @@ _ messages: [ChatMessage],
                 continue
             }
 
+            if let reasoning = delta.reasoningContent, !reasoning.isEmpty {
+                continuation.yield(.reasoning(reasoning))
+            }
+
             if let content = delta.content, !content.isEmpty {
                 continuation.yield(.text(content))
             }
@@ -168,6 +223,52 @@ _ messages: [ChatMessage],
     }
 
     // MARK: - 底层
+
+    /// 当前服务是否属于「思考类」模型：它们会返回 `reasoning_content`，且只要请求带 `tools`，
+    /// 就必须把推理内容原样回传。当地址/模型名能识别出这一类时，即使本轮还没观察到推理内容，
+    /// 也给带 `tool_calls` 的 assistant 消息补上该字段，省去一次被拒后的重试。
+    ///
+    /// 只列「推理内容回传」特征明确的家族；泛托管平台（如 DashScope / SiliconFlow）不预置，
+    /// 交给「已观察到推理」与 400 自愈兜底，避免向不需要该字段的服务塞入未知字段。
+    private var usesReasoningContract: Bool {
+        let base = normalizedBase.lowercased()
+        let name = model.lowercased()
+        let families = [
+            "deepseek", "reasoner", "reasoning", "thinking",
+            "moonshot", "kimi", "glm", "bigmodel", "zhipu", "qwen3", "qwq",
+        ]
+        return families.contains { base.contains($0) || name.contains($0) }
+    }
+
+    /// 构造请求体里的 messages。
+    ///
+    /// 思考类模型（DeepSeek / Kimi / GLM / Qwen3 …）的通行约定：只要请求带 `tools`，凡是
+    /// 带 `tool_calls` 的 assistant 消息都必须回传 `reasoning_content`，缺失就返回 400
+    /// （`The reasoning_content in the thinking mode must be passed back to the API.`）。
+    /// 一旦在本轮上下文里观察到推理内容，其余 assistant 消息也一并补齐，满足「所有历史轮次都要回传」。
+    /// `forceReasoning` 由首次 400 自愈触发，用于覆盖未列入已知名单的同类服务。
+    private func wireMessages(
+        from messages: [ChatMessage],
+        carriesTools: Bool,
+        forceReasoning: Bool
+    ) -> [[String: Any]] {
+        let wires = messages.map(\.wireValue)
+        guard carriesTools else { return wires }
+
+        let hasReasoning = wires.contains { $0["reasoning_content"] != nil }
+        guard hasReasoning || forceReasoning || usesReasoningContract else { return wires }
+
+        return wires.map { wire in
+            guard (wire["role"] as? String) == "assistant", wire["reasoning_content"] == nil else {
+                return wire
+            }
+            // 带工具调用的一定要补；其余仅在已观察到推理时补。
+            guard wire["tool_calls"] != nil || hasReasoning else { return wire }
+            var patched = wire
+            patched["reasoning_content"] = ""
+            return patched
+        }
+    }
 
     private func authorize(_ request: inout URLRequest) {
         guard !apiKey.isEmpty else { return }
@@ -201,10 +302,12 @@ private struct ChunkEnvelope: Decodable {
 
     struct Delta: Decodable {
         let content: String?
+        let reasoningContent: String?
         let toolCalls: [ToolCallDelta]?
 
         enum CodingKeys: String, CodingKey {
             case content
+            case reasoningContent = "reasoning_content"
             case toolCalls = "tool_calls"
         }
     }

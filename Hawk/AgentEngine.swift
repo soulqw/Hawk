@@ -231,7 +231,7 @@ struct AgentEngine: Sendable {
                         unknownToolRetries += 1
                         if unknownToolRetries <= Self.maxUnknownToolRetries {
                             emit(.notice("模型调用了不存在的工具「\(unknown)」，已提示它改用现有工具或直接作答"))
-                            messages.append(.assistant(reply.text))
+                            messages.append(.assistant(reply.text, reasoning: reply.reasoning))
                             messages.append(.user(
                                 Self.unknownToolCorrection(tool: unknown, validTools: tools.validToolNames.sorted())
                             ))
@@ -293,11 +293,11 @@ struct AgentEngine: Sendable {
 
             if reply.usedNativeToolCalls {
                 messages.append(
-                    .assistant(reply.text, toolCalls: pending.compactMap(\.record))
+                    .assistant(reply.text, toolCalls: pending.compactMap(\.record), reasoning: reply.reasoning)
                 )
             } else {
                 // 文本方言：保留模型自己的原文，不引入它不认识的 tool_calls 字段
-                messages.append(.assistant(reply.text))
+                messages.append(.assistant(reply.text, reasoning: reply.reasoning))
             }
 
             var textResults: [String] = []
@@ -400,6 +400,8 @@ struct AgentEngine: Sendable {
 
     private struct ModelReply: Sendable {
         var text: String
+        /// 思考模式的推理内容，必须随 assistant 消息回传给模型服务。
+        var reasoning: String?
         var toolCalls: [PendingCall]
         var recovered: [PendingCall]
         var usedNativeToolCalls: Bool
@@ -441,6 +443,8 @@ struct AgentEngine: Sendable {
             switch delta {
             case .text(let chunk):
                 text += chunk
+            case .reasoning:
+                break
             case .toolCall(let index, let id, let name, let fragment):
                 var accumulator = accumulators[index] ?? Accumulator()
                 if let id, !id.isEmpty { accumulator.id = id }
@@ -631,6 +635,7 @@ struct AgentEngine: Sendable {
         emit: @escaping @Sendable (AgentEvent) -> Void
     ) async throws -> ModelReply {
         var text = ""
+        var reasoning = ""
         var accumulators: [Int: Accumulator] = [:]
         var announcedStreaming = false
 
@@ -648,6 +653,9 @@ struct AgentEngine: Sendable {
                     announcedStreaming = true
                 }
                 emit(.assistantDelta(chunk))
+
+            case .reasoning(let chunk):
+                reasoning += chunk
 
             case .toolCall(let index, let id, let name, let fragment):
                 var accumulator = accumulators[index] ?? Accumulator()
@@ -708,6 +716,7 @@ struct AgentEngine: Sendable {
 
         return ModelReply(
             text: text.trimmingCharacters(in: .whitespacesAndNewlines),
+            reasoning: reasoning.isEmpty ? nil : reasoning,
             toolCalls: native,
             recovered: recovered,
             usedNativeToolCalls: resolved.dialect == .native && !calls.isEmpty

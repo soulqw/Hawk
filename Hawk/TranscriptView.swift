@@ -55,9 +55,9 @@ struct TranscriptView: View {
         case .notice:
             EmptyView()
         case .error(let text):
-            ResultCard(title: "执行失败", text: text, tint: .red, isError: true)
+            ResultCard(vm: vm, title: "执行失败", text: text, tint: .red, isError: true)
         case .summary(let text):
-            ResultCard(title: "执行结果", text: text, tint: .green, isError: false)
+            ResultCard(vm: vm, title: "执行结果", text: text, tint: .green, isError: false)
         }
     }
 }
@@ -191,6 +191,7 @@ private struct ProgressStatusCard: View {
 }
 
 private struct ResultCard: View {
+    @Bindable var vm: AppViewModel
     let title: String
     let text: String
     let tint: Color
@@ -204,7 +205,6 @@ private struct ResultCard: View {
                 Text(title)
                     .font(.system(size: 14, weight: .semibold))
                 Spacer()
-                CopyButton(text: text)
             }
 
             ForEach(ResultBlock.parse(text)) { block in
@@ -215,6 +215,8 @@ private struct ResultCard: View {
                     codeBlock(content, language: language)
                 }
             }
+
+            actionBar
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -240,6 +242,38 @@ private struct ResultCard: View {
 
     private func codeBlock(_ content: String, language: String?) -> some View {
         CodeBlockView(content: content, language: language)
+    }
+
+    /// 底部操作条：复制全部内容 / 追加到输入框。
+    private var actionBar: some View {
+        HStack(spacing: 4) {
+            CopyButton(text: text)
+
+            Button {
+                appendToInput()
+            } label: {
+                Label("引用到输入框", systemImage: "plus")
+                    .font(.caption2)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .help("把这段结果追加到输入框，便于追问或引用")
+
+            Spacer(minLength: 0)
+        }
+        .padding(.top, 2)
+    }
+
+    private func appendToInput() {
+        let quote = text
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { "> \($0)" }
+            .joined(separator: "\n")
+        if vm.taskInput.isEmpty {
+            vm.taskInput = quote + "\n\n"
+        } else {
+            vm.taskInput += "\n\n" + quote + "\n\n"
+        }
     }
 }
 

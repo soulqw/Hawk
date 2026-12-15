@@ -315,11 +315,17 @@ struct ChatMessage: Equatable, Sendable {
     var content: String
     var toolCalls: [ToolCallRecord] = []
     var toolCallID: String?
+    /// 思考模式（如 DeepSeek）返回的推理内容。带 tools 的请求必须原样回传，否则 400。
+    var reasoningContent: String? = nil
 
     static func system(_ text: String) -> ChatMessage { ChatMessage(role: "system", content: text) }
     static func user(_ text: String) -> ChatMessage { ChatMessage(role: "user", content: text) }
-    static func assistant(_ text: String, toolCalls: [ToolCallRecord] = []) -> ChatMessage {
-        ChatMessage(role: "assistant", content: text, toolCalls: toolCalls)
+    static func assistant(
+        _ text: String,
+        toolCalls: [ToolCallRecord] = [],
+        reasoning: String? = nil
+    ) -> ChatMessage {
+        ChatMessage(role: "assistant", content: text, toolCalls: toolCalls, reasoningContent: reasoning)
     }
     static func toolResult(_ text: String, callID: String) -> ChatMessage {
         ChatMessage(role: "tool", content: text, toolCallID: callID)
@@ -327,6 +333,9 @@ struct ChatMessage: Equatable, Sendable {
 
     var wireValue: [String: Any] {
         var value: [String: Any] = ["role": role, "content": content]
+        if let reasoningContent {
+            value["reasoning_content"] = reasoningContent
+        }
         if !toolCalls.isEmpty {
             value["tool_calls"] = toolCalls.map { call -> [String: Any] in
                 [

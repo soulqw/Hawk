@@ -11,6 +11,8 @@ struct AppSettings: Codable, Equatable, Sendable {
     var baseURL: String = ""
     var apiKey: String = ""
     var model: String = "qwen2.5-coder:14b"
+    /// 各云端服务单独保存的 API Key（providerID -> key），切换预设不互相覆盖。
+    var providerAPIKeys: [String: String] = [:]
     var dialect: String = ToolDialect.auto.rawValue
     var workspacePath: String = ""
     var allowWrite: Bool = true
@@ -30,6 +32,14 @@ struct AppSettings: Codable, Equatable, Sendable {
     var contextCharBudget: Int = 16000
     /// 超预算时是否自动裁剪更早的历史。
     var autoTrimContext: Bool = true
+}
+
+/// 选择器里「最近使用」置顶项：记录模型所属服务，便于跨服务快速回切。
+struct RecentModel: Codable, Equatable, Sendable, Hashable, Identifiable {
+    var providerID: String
+    var model: String
+
+    var id: String { "\(providerID)::\(model)" }
 }
 
 // MARK: - 待确认的动作
@@ -138,6 +148,8 @@ final class AppViewModel {
     var baseURL: String = ""
     var apiKey: String = ""
     var model: String = "qwen2.5-coder:14b"
+    /// 各云端服务单独保存的 API Key。
+    var providerAPIKeys: [String: String] = [:]
     var dialect: ToolDialect = .auto
     var workspacePath: String = ""
     var allowWrite: Bool = true
@@ -161,6 +173,10 @@ final class AppViewModel {
     var runPhaseDetail = "选择工作区后，输入你的任务并发送。"
     var availableModels: [String] = []
     var isRefreshingModels = false
+    /// 最近使用的模型（最多 3 个，按最近使用倒序），在选择器顶部置顶展示。
+    var recentModels: [RecentModel] = []
+    /// 需要先填 API Key 才能使用的云端服务（触发 Connect 弹窗）。
+    var pendingConnectProvider: String? = nil
     var pendingApproval: ApprovalRequest?
     var authorizedItems: [AuthorizedItem] = []
     var availableSkills: [RegisteredSkill] = []
@@ -184,8 +200,19 @@ final class AppViewModel {
 
     private static let defaultsKey = "MyApp.settings.v1"
     private static let currentSessionKey = "MyApp.currentSessionID"
+    private static let recentModelsKey = "MyApp.recentModels.v1"
 
     private var runTask: Task<Void, Never>?
+    /// 切到未连接云端服务时的回滚快照：取消连接后恢复，避免 UI 已切换但无有效 Key。
+    private struct ProviderSnapshot {
+        var providerID: String
+        var baseURL: String
+        var model: String
+        var apiKey: String
+        var availableModels: [String]
+    }
+
+    private var pendingConnectRollback: ProviderSnapshot?
     private var approvalContinuations: [UUID: CheckedContinuation<Bool, Never>] = [:]
     private var streamingItemID: UUID?
     private var activeAuthorizedItems: [AuthorizedItem] = []
@@ -202,6 +229,7 @@ final class AppViewModel {
 
     init() {
         apply(AppViewModel.loadStoredSettings())
+        recentModels = AppViewModel.loadRecentModels()
 
         let identifier = UserDefaults.standard.string(forKey: Self.currentSessionKey)
             .flatMap(UUID.init(uuidString:))
@@ -224,6 +252,19 @@ final class AppViewModel {
         return saved
     }
 
+    private static func loadRecentModels() -> [RecentModel] {
+        guard let data = UserDefaults.standard.data(forKey: recentModelsKey),
+              let list = try? JSONDecoder().decode([RecentModel].self, from: data) else {
+            return []
+        }
+        return list
+    }
+
+    private func persistRecentModels() {
+        guard let data = try? JSONEncoder().encode(recentModels) else { return }
+        UserDefaults.standard.set(data, forKey: Self.recentModelsKey)
+    }
+
     // MARK: - 派生值
 
     var resolvedBaseURL: String {
@@ -233,8 +274,12 @@ final class AppViewModel {
     }
 
     var resolvedAPIKey: String {
+        // 当前填写的 Key 优先；为空则回退到按服务独立保存的 Key，最后才是预设默认。
         let trimmed = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty { return trimmed }
+        if let stored = providerAPIKeys[providerID], !stored.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return stored
+        }
         return ProviderPreset.preset(for: providerID).apiKey
     }
 
@@ -261,6 +306,7 @@ final class AppViewModel {
             baseURL: baseURL,
             apiKey: apiKey,
             model: model,
+            providerAPIKeys: providerAPIKeys,
             dialect: dialect.rawValue,
             workspacePath: workspacePath,
             allowWrite: allowWrite,
@@ -283,6 +329,11 @@ final class AppViewModel {
     }
 
     func saveSettings() {
+        // 手动填写的 API Key 同步到按服务独立存储，避免切换预设后丢失。
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !key.isEmpty {
+            providerAPIKeys[providerID] = key
+        }
         guard let data = try? JSONEncoder().encode(settings) else { return }
         UserDefaults.standard.set(data, forKey: Self.defaultsKey)
     }
@@ -292,6 +343,7 @@ final class AppViewModel {
         baseURL = saved.baseURL
         apiKey = saved.apiKey
         model = saved.model
+        providerAPIKeys = saved.providerAPIKeys
         dialect = ToolDialect(rawValue: saved.dialect) ?? .auto
         workspacePath = saved.workspacePath
         allowWrite = saved.allowWrite
@@ -1428,9 +1480,109 @@ final class AppViewModel {
     /// 在聊天窗口切换当前模型。改完即落盘（`settings` 派生自 `model`）。
     func selectModel(_ name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed != model else { return }
+        guard !trimmed.isEmpty else { return }
+        recordRecentModel(trimmed)
+        guard trimmed != model else { return }
         model = trimmed
         statusMessage = "已切换模型 · \(trimmed)"
+    }
+
+    /// 选择「最近使用」里的模型：跨服务时先切到对应服务，再选中模型。
+    func selectRecentModel(_ recent: RecentModel) {
+        if recent.providerID != providerID {
+            applyProviderPreset(recent.providerID)
+            // 目标服务未连接会弹连接窗；此时不应继续把模型切过去，等用户处理完连接。
+            if pendingConnectProvider != nil { return }
+        }
+        selectModel(recent.model)
+    }
+
+    /// 记录一次模型使用：置于最近列表顶部，最多保留 3 个。
+    private func recordRecentModel(_ name: String) {
+        let entry = RecentModel(providerID: providerID, model: name)
+        recentModels.removeAll { $0 == entry }
+        recentModels.insert(entry, at: 0)
+        if recentModels.count > 3 {
+            recentModels = Array(recentModels.prefix(3))
+        }
+        persistRecentModels()
+    }
+
+    /// 应用某个服务预设：联动重置地址与模型，并按需触发 Connect 弹窗（幂等）。
+    func applyProviderPreset(_ id: String) {
+        let preset = ProviderPreset.preset(for: id)
+        let needsConnect = preset.apiKey.isEmpty && providerAPIKeys[id] == nil
+
+        // 需要弹连接窗时，先记录切换前的状态，供取消时回滚。
+        // 已在待连接状态则保留最早那份快照，避免连续切换把回滚点覆盖掉。
+        if needsConnect, pendingConnectRollback == nil {
+            pendingConnectRollback = ProviderSnapshot(
+                providerID: providerID,
+                baseURL: baseURL,
+                model: model,
+                apiKey: apiKey,
+                availableModels: availableModels
+            )
+        }
+
+        providerID = id
+        baseURL = preset.baseURL
+        model = preset.defaultModel
+        availableModels = []
+
+        if preset.apiKey.isEmpty {
+            if needsConnect {
+                apiKey = ""
+                pendingConnectProvider = id
+                statusMessage = "需要先连接 \(preset.name)"
+            } else {
+                apiKey = providerAPIKeys[id] ?? ""
+                statusMessage = "已切换到 \(preset.name)"
+                refreshModels()
+            }
+        } else {
+            // 本地服务（如 Ollama）自带默认 Key：切过去立即拉取内置模型并展示。
+            apiKey = preset.apiKey
+            statusMessage = "已切换到 \(preset.name)"
+            refreshModels()
+        }
+    }
+
+    /// 在模型选择器里点选服务（与设置联动共用同一套逻辑）。
+    func switchProvider(_ id: String) {
+        guard id != providerID else { return }
+        applyProviderPreset(id)
+    }
+
+    /// 连接云端服务：保存用户填的 API Key 并按需刷新模型列表。
+    func connectCloudProvider(apiKey newKey: String) {
+        guard let id = pendingConnectProvider else { return }
+        let key = newKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else {
+            // 没有填入有效 Key 视为未连接成功，回滚到切换前的状态。
+            cancelConnectProvider()
+            return
+        }
+        pendingConnectRollback = nil
+        pendingConnectProvider = nil
+        providerAPIKeys[id] = key
+        apiKey = key
+        statusMessage = "已连接 \(ProviderPreset.preset(for: id).name)，正在获取模型…"
+        refreshModels()
+    }
+
+    /// 取消连接弹窗：回滚到切换前的服务，避免 UI 已切换但无有效 Key 导致后续请求失败。
+    func cancelConnectProvider() {
+        if let snapshot = pendingConnectRollback {
+            providerID = snapshot.providerID
+            baseURL = snapshot.baseURL
+            model = snapshot.model
+            apiKey = snapshot.apiKey
+            availableModels = snapshot.availableModels
+            statusMessage = "已取消连接，保持 \(ProviderPreset.preset(for: snapshot.providerID).name)"
+        }
+        pendingConnectRollback = nil
+        pendingConnectProvider = nil
     }
 
     // MARK: - 运行
