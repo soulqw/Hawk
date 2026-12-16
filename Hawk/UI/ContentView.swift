@@ -808,40 +808,45 @@ private struct SessionSidebarRow: View {
     let isCurrent: Bool
 
     var body: some View {
-        HStack(spacing: 8) {
-            Button {
-                guard !isCurrent, !vm.isRunning else { return }
-                vm.loadSession(session)
-            } label: {
-                rowMain
-            }
-            .buttonStyle(.plain)
-            .disabled(vm.isRunning)
-
-            Button {
-                vm.renameSession(session)
-            } label: {
-                Image(systemName: "pencil")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.borderless)
-            .help("重命名会话")
-
-            if !isCurrent {
+        Button {
+            guard !isCurrent, !vm.isRunning else { return }
+            vm.loadSession(session)
+        } label: {
+            rowMain
+                .padding(.leading, 8)
+                .padding(.trailing, isCurrent ? 28 : 48)
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(vm.isRunning)
+        // 重命名 / 删除叠在整行按钮之上，点击图标走各自动作，点击其他任意位置切换会话。
+        .overlay(alignment: .trailing) {
+            HStack(spacing: 6) {
                 Button {
-                    vm.deleteSession(session)
+                    vm.renameSession(session)
                 } label: {
-                    Image(systemName: "trash")
+                    Image(systemName: "pencil")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.borderless)
-                .help("删除会话")
+                .help("重命名会话")
+
+                if !isCurrent {
+                    Button {
+                        vm.deleteSession(session)
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("删除会话")
+                }
             }
+            .padding(.trailing, 8)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
         .background(
             RoundedRectangle(cornerRadius: 8)
                 .fill(isCurrent ? Color.accentColor.opacity(0.14) : Color.clear)

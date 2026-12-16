@@ -137,6 +137,19 @@ struct ContextUsage: Equatable, Sendable {
 
 // MARK: - 视图模型
 
+/// 获得焦点时光标停在文本末尾的输入框：重命名会话时直接接在原名称后面编辑。
+private final class TrailingCaretTextField: NSTextField {
+    override func becomeFirstResponder() -> Bool {
+        let focused = super.becomeFirstResponder()
+        if let editor = currentEditor() as? NSTextView {
+            let end = (stringValue as NSString).length
+            editor.selectedRange = NSRange(location: end, length: 0)
+            editor.scrollRangeToVisible(editor.selectedRange)
+        }
+        return focused
+    }
+}
+
 /// App 的状态机：持有设置、转录、待审批动作，并把 `AgentEngine` 的事件流翻译成界面状态。
 @MainActor
 @Observable
@@ -400,9 +413,11 @@ final class AppViewModel {
     }
 
     /// 把当前会话写回磁盘。每轮结束后调用，退出 App 也不会丢聊天记录。
-    func persistSession() {
+    /// - Parameter bumpTimestamp: 是否刷新 `updatedAt`。仅在会话内容变化时刷新；
+    ///   纯切换/查看会话不应改变排序时间，避免点击就把会话置顶。
+    func persistSession(bumpTimestamp: Bool = true) {
         session.items = transcript
-        session.updatedAt = Date()
+        if bumpTimestamp { session.updatedAt = Date() }
         if session.workspacePath.isEmpty { session.workspacePath = workspacePath }
         if session.title == "新会话" {
             if let first = transcript.first(where: { $0.dialogueText != nil && isUserItem($0) }),
@@ -503,13 +518,21 @@ final class AppViewModel {
     /// 归档当前会话并开启一个新的上下文。
     func startNewSession() {
         guard !isRunning else { return }
-        persistSession()
 
-        if !transcript.isEmpty {
-            session.updatedAt = Date()
-            archivedSessions.insert(session, at: 0)
+        // 当前会话还是空白时，点「+」不重复开新会话，直接复用，避免堆积空会话。
+        if transcript.isEmpty {
+            UserDefaults.standard.set(session.id.uuidString, forKey: Self.currentSessionKey)
             writeSessionToDisk(session)
+            statusMessage = "新会话"
+            touch()
+            return
         }
+
+        // 无论当前会话是否已有内容都先归档，保证切走后它仍留在会话列表里。
+        persistSession(bumpTimestamp: false)
+        archivedSessions.removeAll { $0.id == session.id }
+        archivedSessions.insert(session, at: 0)
+        writeSessionToDisk(session)
 
         session = ConversationSession(workspacePath: workspacePath)
         transcript = []
@@ -529,12 +552,12 @@ final class AppViewModel {
     func loadSession(_ target: ConversationSession) {
         guard !isRunning else { return }
         guard target.id != session.id else { return }
-        persistSession()
+        // 切换只是查看，不该刷新任何会话的排序时间。
+        persistSession(bumpTimestamp: false)
 
-        if !transcript.isEmpty {
-            archivedSessions.insert(session, at: 0)
-        }
-        archivedSessions.removeAll { $0.id == target.id }
+        // 切换前把当前会话留在列表里——即使是空白会话也不丢弃，避免它「消失」。
+        archivedSessions.removeAll { $0.id == target.id || $0.id == session.id }
+        archivedSessions.insert(session, at: 0)
 
         session = target
         transcript = target.items
@@ -556,6 +579,15 @@ final class AppViewModel {
     func deleteSession(_ target: ConversationSession) {
         guard !isRunning else { return }
         guard target.id != session.id else { return }
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "删除会话「\(target.title)」？"
+        alert.informativeText = "删除后该会话的聊天记录和执行日志将被移除，且无法恢复。"
+        alert.addButton(withTitle: "删除")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
         archivedSessions.removeAll { $0.id == target.id }
         let path = (sessionsRoot as NSString).appendingPathComponent("\(target.id.uuidString).json")
         try? FileManager.default.removeItem(atPath: path)
@@ -571,10 +603,11 @@ final class AppViewModel {
         alert.messageText = "重命名会话"
         alert.informativeText = "给这个会话设置一个更清晰的名称。"
 
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
-        field.stringValue = target.title == "新会话" ? "" : target.title
+        let field = TrailingCaretTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        field.stringValue = target.title
         field.placeholderString = "输入会话名称"
         alert.accessoryView = field
+        alert.window.initialFirstResponder = field
         alert.addButton(withTitle: "保存")
         alert.addButton(withTitle: "取消")
 
@@ -585,21 +618,24 @@ final class AppViewModel {
 
         if target.id == session.id {
             session.title = trimmed
-            persistSession()
+            persistSession(bumpTimestamp: false)
         } else if let index = archivedSessions.firstIndex(where: { $0.id == target.id }) {
             archivedSessions[index].title = trimmed
-            archivedSessions[index].updatedAt = Date()
             writeSessionToDisk(archivedSessions[index])
-            archivedSessions.sort { $0.updatedAt > $1.updatedAt }
         }
 
         statusMessage = "已重命名为「\(trimmed)」"
         touch()
     }
 
-    /// 当前会话 + 历史会话，供上下文面板展示。
+    /// 当前会话 + 历史会话，供侧边栏与上下文面板展示。
+    /// 统一按最近更新时间排序；切换会话不会刷新 `updatedAt`，所以点击不会把会话置顶。
     var allSessions: [ConversationSession] {
-        [session] + archivedSessions
+        ([session] + archivedSessions).sorted { lhs, rhs in
+            if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+            if lhs.createdAt != rhs.createdAt { return lhs.createdAt > rhs.createdAt }
+            return lhs.id.uuidString < rhs.id.uuidString
+        }
     }
 
     // MARK: - 会话启动装载（记忆 / 技能 / 上下文）
