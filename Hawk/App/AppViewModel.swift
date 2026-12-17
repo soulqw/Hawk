@@ -42,6 +42,16 @@ struct RecentModel: Codable, Equatable, Sendable, Hashable, Identifiable {
     var id: String { "\(providerID)::\(model)" }
 }
 
+/// 「我的模型」收藏项：`model` 用于请求，`title`/`badge` 用于展示（保存时快照，避免依赖在线列表）。
+struct SavedModel: Codable, Equatable, Sendable, Hashable, Identifiable {
+    var providerID: String
+    var model: String
+    var title: String
+    var badge: String?
+
+    var id: String { "\(providerID)::\(model)" }
+}
+
 // MARK: - 待确认的动作
 
 struct ApprovalRequest: Identifiable, Sendable {
@@ -184,14 +194,18 @@ final class AppViewModel {
     var statusMessage = "就绪"
     var runPhaseTitle = "等待开始"
     var runPhaseDetail = "选择工作区后，输入你的任务并发送。"
-    var availableModels: [String] = []
+    var availableModels: [RemoteModel] = []
     var isRefreshingModels = false
     /// 最近使用的模型（最多 3 个，按最近使用倒序），在选择器顶部置顶展示。
     var recentModels: [RecentModel] = []
+    /// 「我的模型」：用户手动收藏、可增删的模型清单，跨服务保留。
+    var favoriteModels: [SavedModel] = []
     /// 需要先填 API Key 才能使用的云端服务（触发 Connect 弹窗）。
     var pendingConnectProvider: String? = nil
     var pendingApproval: ApprovalRequest?
     var authorizedItems: [AuthorizedItem] = []
+    /// 待发送的多模态附件（内存态，含原始字节），随下一轮请求内联给模型。
+    var pendingAttachments: [ChatAttachment] = []
     var availableSkills: [RegisteredSkill] = []
     var isRefreshingSkills = false
     var customSkillPaths: [String] = []
@@ -214,6 +228,7 @@ final class AppViewModel {
     private static let defaultsKey = "MyApp.settings.v1"
     private static let currentSessionKey = "MyApp.currentSessionID"
     private static let recentModelsKey = "MyApp.recentModels.v1"
+    private static let favoriteModelsKey = "MyApp.favoriteModels.v1"
 
     private var runTask: Task<Void, Never>?
     /// 切到未连接云端服务时的回滚快照：取消连接后恢复，避免 UI 已切换但无有效 Key。
@@ -222,7 +237,7 @@ final class AppViewModel {
         var baseURL: String
         var model: String
         var apiKey: String
-        var availableModels: [String]
+        var availableModels: [RemoteModel]
     }
 
     private var pendingConnectRollback: ProviderSnapshot?
@@ -243,6 +258,7 @@ final class AppViewModel {
     init() {
         apply(AppViewModel.loadStoredSettings())
         recentModels = AppViewModel.loadRecentModels()
+        favoriteModels = AppViewModel.loadFavoriteModels()
 
         let identifier = UserDefaults.standard.string(forKey: Self.currentSessionKey)
             .flatMap(UUID.init(uuidString:))
@@ -276,6 +292,19 @@ final class AppViewModel {
     private func persistRecentModels() {
         guard let data = try? JSONEncoder().encode(recentModels) else { return }
         UserDefaults.standard.set(data, forKey: Self.recentModelsKey)
+    }
+
+    private static func loadFavoriteModels() -> [SavedModel] {
+        guard let data = UserDefaults.standard.data(forKey: favoriteModelsKey),
+              let list = try? JSONDecoder().decode([SavedModel].self, from: data) else {
+            return []
+        }
+        return list
+    }
+
+    private func persistFavoriteModels() {
+        guard let data = try? JSONEncoder().encode(favoriteModels) else { return }
+        UserDefaults.standard.set(data, forKey: Self.favoriteModelsKey)
     }
 
     // MARK: - 派生值
@@ -542,6 +571,7 @@ final class AppViewModel {
         stepIndex = 0
         taskInput = ""
         authorizedItems = []
+        pendingAttachments = []
         statusMessage = "新会话"
         runPhaseTitle = "等待开始"
         runPhaseDetail = workspacePath.isEmpty ? "选择工作区后，输入你的任务并发送。" : "准备就绪，随时可以发送新任务。"
@@ -568,6 +598,7 @@ final class AppViewModel {
         stepIndex = 0
         taskInput = ""
         authorizedItems = []
+        pendingAttachments = []
         runPhaseTitle = "等待开始"
         runPhaseDetail = target.items.isEmpty ? "这个会话还没有记录，直接发送任务即可。" : "已切回该会话，历史记录可继续回溯。"
         statusMessage = "已切换到「\(target.title)」"
@@ -810,13 +841,148 @@ final class AppViewModel {
         panel.allowsMultipleSelection = true
         panel.canCreateDirectories = false
         panel.prompt = "添加"
-        panel.message = "选择要附加到输入框的文件或目录，模型将获得这些路径的读写权限。"
+        panel.message = "图片会直接内联给模型；其他文件将以路径授权方式附加。"
         if !workspacePath.isEmpty {
             panel.directoryURL = URL(fileURLWithPath: workspacePath)
         }
         if panel.runModal() == .OK {
-            addAuthorizedURLs(panel.urls)
+            attach(urls: panel.urls)
         }
+    }
+
+    /// 按文件模态分流附件：
+    /// - 模型声明支持、且协议可内联的（当前为图片）→ 直接内联进上下文；
+    /// - 其余（含模型不支持的模态）→ 退回「路径授权」，避免模型去硬读二进制而瞎猜。
+    func attach(urls: [URL]) {
+        var inline: [ChatAttachment] = []
+        var fallbackPaths: [URL] = []
+        var oversizedImageCount = 0
+        var unsupportedImageCount = 0
+        let imageSupported = supportsInline(.image)
+
+        for url in urls {
+            let kind = AttachmentKind.classify(url: url)
+            if kind == .image {
+                guard imageSupported else {
+                    unsupportedImageCount += 1
+                    fallbackPaths.append(url)
+                    continue
+                }
+                if let attachment = makeImageAttachment(url: url) {
+                    inline.append(attachment)
+                    continue
+                }
+                oversizedImageCount += 1
+            }
+            fallbackPaths.append(url)
+        }
+
+        if !inline.isEmpty {
+            pendingAttachments.append(contentsOf: inline)
+        }
+        if !fallbackPaths.isEmpty {
+            addAuthorizedURLs(fallbackPaths)
+        }
+
+        if unsupportedImageCount > 0 {
+            statusMessage = "当前模型未声明图片输入能力，\(unsupportedImageCount) 张图片改为路径授权"
+        } else if oversizedImageCount > 0 {
+            statusMessage = "\(oversizedImageCount) 张图片超出内联大小限制，已改为路径授权"
+        } else if !inline.isEmpty {
+            statusMessage = "已添加 \(inline.count) 张图片（将内联给模型）"
+        }
+    }
+
+    func removePendingAttachment(_ id: UUID) {
+        pendingAttachments.removeAll { $0.id == id }
+        statusMessage = pendingAttachments.isEmpty ? "已移除附件" : "已附加 \(pendingAttachments.count) 个内联附件"
+    }
+
+    /// 从剪贴板读取图片并内联；没有图片或模型不支持时给出提示。
+    @discardableResult
+    func attachFromPasteboard() -> Bool {
+        guard let image = NSImage(pasteboard: NSPasteboard.general),
+              let png = Self.pngData(from: image) else {
+            statusMessage = "剪贴板里没有可用图片"
+            return false
+        }
+        return addImageAttachment(png: png, name: "粘贴的图片.png")
+    }
+
+    /// 统一入口：把一份 PNG 字节转成内联附件（含缩略图）。模型不支持图片时直接拒绝。
+    @discardableResult
+    private func addImageAttachment(png: Data, name: String) -> Bool {
+        guard supportsInline(.image) else {
+            statusMessage = "当前模型未声明图片输入能力，已忽略该图片"
+            return false
+        }
+        pendingAttachments.append(
+            ChatAttachment(
+                kind: .image,
+                mimeType: "image/png",
+                name: name,
+                data: png.base64EncodedString(),
+                thumbnail: Self.thumbnailBase64(from: png, type: .png)
+            )
+        )
+        statusMessage = "已添加图片（将内联给模型）"
+        return true
+    }
+
+    /// 把任意位图统一转成 PNG 字节，便于内联与生成缩略图。
+    private static func pngData(from image: NSImage) -> Data? {
+        guard let tiff = image.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff) else { return nil }
+        return rep.representation(using: .png, properties: [:])
+    }
+
+    /// 当前模型是否声明支持某模态输入。未拉取到模型信息时对图片保持乐观，
+    /// 其余模态一律按不支持处理，避免把二进制硬塞给纯文本模型。
+    func supportsInline(_ kind: AttachmentKind) -> Bool {
+        guard let remote = availableModels.first(where: { $0.id == resolvedModel }) else {
+            return kind == .image
+        }
+        return remote.supports(kind)
+    }
+
+    /// 单张内联附件的字节上限：超过则退回路径授权，避免请求体过大。
+    private static let maxInlineAttachmentBytes = 8 * 1024 * 1024
+
+    private func makeImageAttachment(url: URL) -> ChatAttachment? {
+        guard let data = try? Data(contentsOf: url), !data.isEmpty,
+              data.count <= Self.maxInlineAttachmentBytes else {
+            return nil
+        }
+        let type = (try? url.resourceValues(forKeys: [.contentTypeKey]))?.contentType
+            ?? UTType(filenameExtension: url.pathExtension)
+        let mime = type?.preferredMIMEType ?? "application/octet-stream"
+        return ChatAttachment(
+            kind: .image,
+            mimeType: mime,
+            name: url.lastPathComponent,
+            data: data.base64EncodedString(),
+            thumbnail: type.flatMap { Self.thumbnailBase64(from: data, type: $0) }
+        )
+    }
+
+    /// 生成展示用缩略图（最长边 240pt 的 JPEG）。失败返回 nil，展示时退化为文件名 chip。
+    private static func thumbnailBase64(from data: Data, type: UTType) -> String? {
+        guard type.conforms(to: .image), let image = NSImage(data: data) else { return nil }
+        let size = image.size
+        guard size.width > 0, size.height > 0 else { return nil }
+        let maxEdge: CGFloat = 240
+        let scale = min(1, maxEdge / max(size.width, size.height))
+        let target = NSSize(width: max(1, size.width * scale), height: max(1, size.height * scale))
+        let thumbnail = NSImage(size: target)
+        thumbnail.lockFocus()
+        image.draw(in: NSRect(origin: .zero, size: target))
+        thumbnail.unlockFocus()
+        guard let tiff = thumbnail.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff),
+              let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.7]) else {
+            return nil
+        }
+        return jpeg.base64EncodedString()
     }
 
     func removeAuthorizedItem(id: String) {
@@ -944,6 +1110,12 @@ final class AppViewModel {
         let path = resolvedSkillsLibraryPath
         try? FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+    }
+
+    /// 在访达中定位某个 Skill 所在目录。Skill 可能来自「技能库」或「项目」根，
+    /// 直接定位到 Skill 自身目录，才能与面板中展示的条目保持一致。
+    func revealSkill(_ skill: RegisteredSkill) {
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: skill.path)])
     }
 
     func uploadSkills() {
@@ -1094,7 +1266,7 @@ final class AppViewModel {
                 guard let self else { return }
                 guard let fileURL = item as? URL, fileURL.isFileURL else { return }
                 Task { @MainActor in
-                    self.addAuthorizedURLs([fileURL])
+                    self.attach(urls: [fileURL])
                 }
             }
         }
@@ -1533,6 +1705,50 @@ final class AppViewModel {
         selectModel(recent.model)
     }
 
+    /// 选择「我的模型」里的收藏项：跨服务时先切到对应服务，再选中模型。
+    func selectSavedModel(_ item: SavedModel) {
+        if item.providerID != providerID {
+            applyProviderPreset(item.providerID)
+            // 目标服务未连接会弹连接窗；此时不应继续把模型切过去，等用户处理完连接。
+            if pendingConnectProvider != nil { return }
+        }
+        selectModel(item.model)
+    }
+
+    /// 当前模型是否已在「我的模型」中。
+    var isCurrentModelFavorite: Bool {
+        favoriteModels.contains { $0.providerID == providerID && $0.model == resolvedModel }
+    }
+
+    /// 把当前模型加入「我的模型」；已存在则不重复添加。
+    func addCurrentModelToFavorites() {
+        guard !isCurrentModelFavorite else { return }
+        let entry = makeSavedModel(providerID: providerID, model: resolvedModel)
+        favoriteModels.append(entry)
+        persistFavoriteModels()
+        statusMessage = "已加入我的模型 · \(entry.title)"
+    }
+
+    /// 从「我的模型」移除一条收藏。
+    func removeFavorite(_ item: SavedModel) {
+        favoriteModels.removeAll { $0 == item }
+        persistFavoriteModels()
+        statusMessage = "已移除 · \(item.title)"
+    }
+
+    /// 组装收藏项：优先取在线列表里的展示名与版本号，取不到就用模型名兜底。
+    private func makeSavedModel(providerID: String, model: String) -> SavedModel {
+        let remote = providerID == self.providerID
+            ? availableModels.first { $0.id == model }
+            : nil
+        return SavedModel(
+            providerID: providerID,
+            model: model,
+            title: remote?.title ?? model,
+            badge: remote?.badge
+        )
+    }
+
     /// 记录一次模型使用：置于最近列表顶部，最多保留 3 个。
     private func recordRecentModel(_ name: String) {
         let entry = RecentModel(providerID: providerID, model: name)
@@ -1627,7 +1843,8 @@ final class AppViewModel {
         guard !isRunning else { return }
 
         let task = taskInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !task.isEmpty else { return }
+        // 允许「只带附件」发送：只要有一条内联附件，空文本也可以作为一个任务。
+        guard !task.isEmpty || !pendingAttachments.isEmpty else { return }
 
         let workspace = workspacePath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !workspace.isEmpty else {
@@ -1700,16 +1917,23 @@ final class AppViewModel {
             config: config
         )
 
-        let effectiveTask = buildTaskForModel(task)
+        // 只带附件、没有文字时，补一句默认指令，给模型一个明确任务上下文。
+        let taskForModel = task.isEmpty ? "请查看我上传的附件，并说明你对它的理解。" : task
+        let effectiveTask = buildTaskForModel(taskForModel)
+
+        // 内联附件随本轮请求发出；转录里只保留展示信息（缩略图），避免会话文件被原图撑大。
+        let turnAttachments = pendingAttachments
+        let turnAttachmentsForDisplay = turnAttachments.map(\.displayOnly)
 
         // 像聊天一样累积：不重置转录，只在末尾追加本轮提问。
         currentTurnStart = transcript.count
         transcript.append(.notice(bootstrapLogNotice()))
-        transcript.append(.user(task))
+        transcript.append(.user(task, attachments: turnAttachmentsForDisplay))
         persistSession()
 
         taskInput = ""
         authorizedItems = []
+        pendingAttachments = []
         streamingItemID = nil
         stepIndex = 0
         stepTotal = maxSteps
@@ -1733,6 +1957,7 @@ final class AppViewModel {
                     task: effectiveTask,
                     history: history,
                     bootstrap: bootstrap,
+                    attachments: turnAttachments,
                     executor: executor
                 ) {
                     await self.apply(event)

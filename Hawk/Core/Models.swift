@@ -1,4 +1,5 @@
 import Foundation
+import UniformTypeIdentifiers
 
 // MARK: - 任意 JSON 值
 
@@ -309,6 +310,68 @@ struct ToolCallRecord: Equatable, Sendable {
     var argumentsJSON: String
 }
 
+// MARK: - 多模态附件
+
+/// 附件模态。新增模态时只需在两处登记：`classify` 的分类规则与
+/// `ChatAttachment.wirePart` 的请求片段，其余链路（预判、展示、发送）自动生效。
+enum AttachmentKind: String, Codable, Sendable, CaseIterable {
+    case image
+    case audio
+    case video
+    case text
+    case other
+
+    /// 服务 `/models` 里 `input_modalities` 使用的模态名。
+    var modalityName: String {
+        switch self {
+        case .image: return "image"
+        case .audio: return "audio"
+        case .video: return "video"
+        case .text: return "text"
+        case .other: return "file"
+        }
+    }
+
+    /// 依据文件真实类型判定模态：优先系统识别的 UTType，其次扩展名，最后归为 other。
+    static func classify(url: URL) -> AttachmentKind {
+        let type = (try? url.resourceValues(forKeys: [.contentTypeKey]))?.contentType
+            ?? UTType(filenameExtension: url.pathExtension)
+        guard let type else { return .other }
+        if type.conforms(to: .image) { return .image }
+        if type.conforms(to: .audio) { return .audio }
+        if type.conforms(to: .movie) || type.conforms(to: .video) { return .video }
+        if type.conforms(to: .text) { return .text }
+        return .other
+    }
+}
+
+/// 一条多模态附件。既随请求内联给模型，也用于会话里展示缩略图。
+/// `data` 是原始字节（base64，发送用）；`thumbnail` 是小尺寸预览（落盘展示用）。
+struct ChatAttachment: Codable, Equatable, Sendable, Identifiable {
+    var id = UUID()
+    var kind: AttachmentKind
+    var mimeType: String
+    var name: String
+    var data: String?
+    var thumbnail: String?
+
+    /// 转成 OpenAI 兼容的 content part；协议暂不支持的模态返回 nil（调用方已做前置预判）。
+    var wirePart: [String: Any]? {
+        guard let data, !data.isEmpty else { return nil }
+        switch kind {
+        case .image:
+            return ["type": "image_url", "image_url": ["url": "data:\(mimeType);base64,\(data)"]]
+        case .audio, .video, .text, .other:
+            return nil
+        }
+    }
+
+    /// 落盘态副本：丢弃原始字节，只留展示所需信息，避免会话文件被原图撑大。
+    var displayOnly: ChatAttachment {
+        ChatAttachment(id: id, kind: kind, mimeType: mimeType, name: name, data: nil, thumbnail: thumbnail)
+    }
+}
+
 /// 一条会话消息，既用于展示也用于构造请求体。
 struct ChatMessage: Equatable, Sendable {
     var role: String
@@ -317,9 +380,13 @@ struct ChatMessage: Equatable, Sendable {
     var toolCallID: String?
     /// 思考模式（如 DeepSeek）返回的推理内容。带 tools 的请求必须原样回传，否则 400。
     var reasoningContent: String? = nil
+    /// 多模态附件；非空时 `content` 会以数组形式（text + image_url…）发出。
+    var attachments: [ChatAttachment] = []
 
     static func system(_ text: String) -> ChatMessage { ChatMessage(role: "system", content: text) }
-    static func user(_ text: String) -> ChatMessage { ChatMessage(role: "user", content: text) }
+    static func user(_ text: String, attachments: [ChatAttachment] = []) -> ChatMessage {
+        ChatMessage(role: "user", content: text, attachments: attachments)
+    }
     static func assistant(
         _ text: String,
         toolCalls: [ToolCallRecord] = [],
@@ -332,7 +399,19 @@ struct ChatMessage: Equatable, Sendable {
     }
 
     var wireValue: [String: Any] {
-        var value: [String: Any] = ["role": role, "content": content]
+        var value: [String: Any] = ["role": role]
+        let parts = attachments.compactMap(\.wirePart)
+        if parts.isEmpty {
+            value["content"] = content
+        } else {
+            // 纯文本仍用字符串，带附件才升级为多段数组，兼容不支持多模态的服务。
+            var contentParts: [[String: Any]] = []
+            if !content.isEmpty {
+                contentParts.append(["type": "text", "text": content])
+            }
+            contentParts.append(contentsOf: parts)
+            value["content"] = contentParts
+        }
         if let reasoningContent {
             value["reasoning_content"] = reasoningContent
         }
@@ -369,8 +448,26 @@ struct TranscriptItem: Identifiable, Equatable, Sendable, Codable {
     var id = UUID()
     var kind: Kind
     var createdAt = Date()
+    /// 本轮用户消息携带的多模态附件（仅展示信息，不含原始字节）。
+    var attachments: [ChatAttachment] = []
 
-    static func user(_ text: String) -> TranscriptItem { TranscriptItem(kind: .user(text)) }
+    init(kind: Kind, attachments: [ChatAttachment] = []) {
+        self.kind = kind
+        self.attachments = attachments
+    }
+
+    /// 旧会话没有 `attachments` 字段，这里按缺省处理，避免历史记录解码失败。
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        kind = try container.decode(Kind.self, forKey: .kind)
+        createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        attachments = try container.decodeIfPresent([ChatAttachment].self, forKey: .attachments) ?? []
+    }
+
+    static func user(_ text: String, attachments: [ChatAttachment] = []) -> TranscriptItem {
+        TranscriptItem(kind: .user(text), attachments: attachments)
+    }
     static func assistant(_ text: String) -> TranscriptItem { TranscriptItem(kind: .assistant(text)) }
     static func notice(_ text: String) -> TranscriptItem { TranscriptItem(kind: .notice(text)) }
     static func error(_ text: String) -> TranscriptItem { TranscriptItem(kind: .error(text)) }
@@ -463,6 +560,35 @@ struct AgentRunConfig: Sendable {
     var requireApproval: Bool = true
     var extraAllowedCommands: [String] = []
     var extraDangerousPatterns: [String] = []
+}
+
+// MARK: - 服务返回的模型条目
+
+/// `/models` 返回的单个模型。`id` 用于请求，`title`/`badge` 仅用于展示，
+/// 这样既能保住服务给的展示名（如 DeepSeek-V4.1-Flash），也保留版本号（如 1214）。
+struct RemoteModel: Identifiable, Hashable, Sendable {
+    /// 请求时使用的模型名，如 `deepseek-flash`。
+    var id: String
+    /// 展示名，如 `DeepSeek-V4.1-Flash`；服务未提供时回退为 `id`。
+    var title: String
+    /// 版本/标签后缀，如 `1214`；没有则隐藏。
+    var badge: String?
+    /// 服务声明的输入模态（如 `["text","image"]`）；未声明时按纯文本处理。
+    var inputModalities: [String] = ["text"]
+
+    init(id: String, title: String? = nil, badge: String? = nil, inputModalities: [String] = ["text"]) {
+        self.id = id
+        let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.title = trimmed.isEmpty ? id : trimmed
+        let tag = badge?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.badge = tag.isEmpty ? nil : tag
+        self.inputModalities = inputModalities
+    }
+
+    /// 是否声明支持某模态输入。
+    func supports(_ kind: AttachmentKind) -> Bool {
+        inputModalities.contains(kind.modalityName)
+    }
 }
 
 // MARK: - 推理服务预设

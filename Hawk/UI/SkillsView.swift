@@ -48,12 +48,16 @@ struct SkillsView: View {
             .help("重新扫描技能目录")
 
             Button {
-                vm.revealSkillsLibrary()
+                if let skill = selectedSkill {
+                    vm.revealSkill(skill)
+                } else {
+                    vm.revealSkillsLibrary()
+                }
             } label: {
                 Label("定位 Skill 目录", systemImage: "folder")
             }
             .controlSize(.small)
-            .help("在访达中打开技能库目录")
+            .help("在访达中定位当前选中 Skill 所在目录")
 
             Button {
                 dismiss()

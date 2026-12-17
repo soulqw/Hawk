@@ -7,6 +7,7 @@ struct SettingsView: View {
     var body: some View {
         Form {
             serviceSection
+            modelsSection
             runSection
             workspaceSection
             safetySection
@@ -68,8 +69,8 @@ struct SettingsView: View {
                     if vm.availableModels.isEmpty {
                         Text("点「刷新」获取模型列表")
                     } else {
-                        ForEach(vm.availableModels, id: \.self) { name in
-                            Button(name) { vm.model = name }
+                        ForEach(vm.availableModels) { item in
+                            Button(modelMenuLabel(item)) { vm.model = item.id }
                         }
                     }
                 } label: {
@@ -91,10 +92,82 @@ struct SettingsView: View {
                 .disabled(vm.isRefreshingModels)
             }
 
+            if let remote = currentModelRemote {
+                Text("当前：\(modelMenuLabel(remote))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Text(vm.statusMessage)
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
+    }
+
+    // MARK: - 我的模型
+
+    private var modelsSection: some View {
+        Section("我的模型") {
+            if vm.favoriteModels.isEmpty {
+                Text("还没有收藏模型。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(vm.favoriteModels) { item in
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(item.title)
+                                .font(.system(size: 12, design: .monospaced))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Text("\(ProviderPreset.preset(for: item.providerID).name) · \(item.model)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        if let badge = item.badge {
+                            Text(badge)
+                                .font(.system(size: 10, weight: .semibold))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(Color.accentColor.opacity(0.15)))
+                        }
+                        Spacer(minLength: 6)
+                        Button {
+                            vm.removeFavorite(item)
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.borderless)
+                        .help("从我的模型移除")
+                    }
+                }
+            }
+
+            Button {
+                vm.addCurrentModelToFavorites()
+            } label: {
+                Label("把当前模型加入我的模型", systemImage: "star")
+            }
+            .disabled(vm.isCurrentModelFavorite)
+            Text(vm.isCurrentModelFavorite
+                 ? "当前模型已在「我的模型」中。"
+                 : "收藏后可跨服务快速切换；该清单仅保存在本地。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    /// 当前模型在在线列表中的完整条目（含展示名与版本号），未拉取到时为 nil。
+    private var currentModelRemote: RemoteModel? {
+        vm.availableModels.first { $0.id == vm.resolvedModel }
+    }
+
+    /// 菜单/说明里的模型展示串：有版本号时一并带上。
+    private func modelMenuLabel(_ item: RemoteModel) -> String {
+        guard let badge = item.badge else { return item.title }
+        return "\(item.title)（\(badge)）"
     }
 
     private var apiKeyHint: String {

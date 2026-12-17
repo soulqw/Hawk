@@ -39,7 +39,7 @@ struct LLMClient: StreamingChatClient, Sendable {
 
     // MARK: - 模型列表
 
-    func listModels() async throws -> [String] {
+    func listModels() async throws -> [RemoteModel] {
         guard let url = URL(string: normalizedBase + "/models") else {
             throw AgentError.badURL(baseURL)
         }
@@ -59,14 +59,23 @@ struct LLMClient: StreamingChatClient, Sendable {
             return []
         }
 
-        if let entries = root["data"] as? [[String: Any]] {
-            return entries.compactMap { $0["id"] as? String }.sorted()
+        // OpenAI 兼容服务用 data[]，少数服务用 models[]；两者结构一致。
+        let entries = (root["data"] as? [[String: Any]]) ?? (root["models"] as? [[String: Any]]) ?? []
+        return entries
+            .compactMap(Self.remoteModel(from:))
+            .sorted { $0.id < $1.id }
+    }
+
+    /// 解析一条模型记录：`id` 用于请求，`name`/badge 用于展示，`input_modalities` 用于能力预判。
+    private static func remoteModel(from entry: [String: Any]) -> RemoteModel? {
+        guard let id = (entry["id"] as? String) ?? (entry["name"] as? String), !id.isEmpty else {
+            return nil
         }
-        // 少数服务用 models[].name
-        if let entries = root["models"] as? [[String: Any]] {
-            return entries.compactMap { $0["name"] as? String ?? $0["id"] as? String }.sorted()
-        }
-        return []
+        let title = entry["name"] as? String
+        let badge = ((entry["client_metadata"] as? [String: Any])?["deepseek-harness"] as? [String: Any])?["badge"] as? [String: Any]
+        // 未声明模态的服务按纯文本处理；声明了就按声明值，供附件内联前预判。
+        let modalities = entry["input_modalities"] as? [String] ?? ["text"]
+        return RemoteModel(id: id, title: title, badge: badge?["text"] as? String, inputModalities: modalities)
     }
 
     // MARK: - 流式对话

@@ -277,10 +277,13 @@ private struct ModelPickerButton: View {
         ProviderPreset.preset(for: vm.providerID).name
     }
 
-    private var filtered: [String] {
+    private var filtered: [RemoteModel] {
         let keyword = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !keyword.isEmpty else { return vm.availableModels }
-        return vm.availableModels.filter { $0.localizedCaseInsensitiveContains(keyword) }
+        return vm.availableModels.filter {
+            $0.id.localizedCaseInsensitiveContains(keyword)
+                || $0.title.localizedCaseInsensitiveContains(keyword)
+        }
     }
 
     /// 正在搜索关键词（此时不展示置顶的最近使用）。
@@ -294,10 +297,23 @@ private struct ModelPickerButton: View {
     }
 
     /// 当前服务联动列表：排除已置顶的最近使用项，避免重复展示。
-    private var listModels: [String] {
+    private var listModels: [RemoteModel] {
         guard !isSearching else { return filtered }
         let pinned = Set(recentItems.map(\.model))
-        return filtered.filter { !pinned.contains($0) }
+        return filtered.filter { !pinned.contains($0.id) }
+    }
+
+    /// 展示名：优先用在线列表里的完整名（含版本号），取不到则回退模型名。
+    private func displayTitle(for id: String) -> String {
+        vm.availableModels.first { $0.id == id }?.title ?? id
+    }
+
+    /// 展示串：有版本号时附在名字后面。
+    private func displayString(for id: String) -> String {
+        guard let item = vm.availableModels.first(where: { $0.id == id }), let badge = item.badge else {
+            return displayTitle(for: id)
+        }
+        return "\(item.title)（\(badge)）"
     }
 
     var body: some View {
@@ -306,7 +322,7 @@ private struct ModelPickerButton: View {
             if vm.availableModels.isEmpty { vm.refreshModels() }
         } label: {
             HStack(spacing: 5) {
-                Text("\(providerName) / \(vm.resolvedModel)")
+                Text("\(providerName) / \(displayString(for: vm.resolvedModel))")
                     .font(.system(size: 12))
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -393,7 +409,7 @@ private struct ModelPickerButton: View {
                 Divider()
             }
 
-            if listModels.isEmpty && (isSearching || recentItems.isEmpty) {
+            if listModels.isEmpty && (isSearching || (recentItems.isEmpty && vm.favoriteModels.isEmpty)) {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(vm.availableModels.isEmpty ? "还没有获取到模型" : "没有匹配的模型")
                         .font(.system(size: 12, weight: .medium))
@@ -408,14 +424,19 @@ private struct ModelPickerButton: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
+                        // 二级标题：「我的模型」收藏置顶。
+                        if !isSearching, !vm.favoriteModels.isEmpty {
+                            sectionLabel("我的模型")
+                            ForEach(vm.favoriteModels) { item in
+                                favoriteRow(item)
+                            }
+                            Divider()
+                                .padding(.vertical, 2)
+                        }
+
                         // 二级标题：最近使用置顶（最多 3 个）。
                         if !isSearching, !recentItems.isEmpty {
-                            Text("Recent")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                                .textCase(.uppercase)
-                                .padding(.horizontal, 10)
-                                .padding(.top, 2)
+                            sectionLabel("Recent")
                             ForEach(recentItems) { item in
                                 recentRow(item)
                             }
@@ -423,13 +444,13 @@ private struct ModelPickerButton: View {
                                 .padding(.vertical, 2)
                         }
 
-                        ForEach(listModels, id: \.self) { name in
+                        ForEach(listModels) { item in
                             modelRow(
-                                title: name,
+                                title: displayString(for: item.id),
                                 subtitle: nil,
-                                isSelected: name == vm.model
+                                isSelected: item.id == vm.model
                             ) {
-                                vm.selectModel(name)
+                                vm.selectModel(item.id)
                                 showingPicker = false
                             }
                         }
@@ -440,6 +461,16 @@ private struct ModelPickerButton: View {
             }
         }
         .frame(width: 280)
+    }
+
+    /// 分区小标题（Recent / 我的模型）。
+    private func sectionLabel(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .textCase(.uppercase)
+            .padding(.horizontal, 10)
+            .padding(.top, 2)
     }
 
     /// 一行模型：勾选态 + 名称（+ 可选副标题）。
@@ -482,8 +513,21 @@ private struct ModelPickerButton: View {
         let subtitle = item.providerID == vm.providerID
             ? nil
             : ProviderPreset.preset(for: item.providerID).name
-        return modelRow(title: item.model, subtitle: subtitle, isSelected: isCurrent) {
+        return modelRow(title: displayString(for: item.model), subtitle: subtitle, isSelected: isCurrent) {
             vm.selectRecentModel(item)
+            showingPicker = false
+        }
+    }
+
+    /// 「我的模型」行：收藏项自带展示名与版本号快照，跨服务时标注服务名。
+    private func favoriteRow(_ item: SavedModel) -> some View {
+        let isCurrent = item.model == vm.model && item.providerID == vm.providerID
+        let subtitle = item.providerID == vm.providerID
+            ? nil
+            : ProviderPreset.preset(for: item.providerID).name
+        let title = item.badge.map { "\(item.title)（\($0)）" } ?? item.title
+        return modelRow(title: title, subtitle: subtitle, isSelected: isCurrent) {
+            vm.selectSavedModel(item)
             showingPicker = false
         }
     }
@@ -496,8 +540,9 @@ private struct Composer: View {
     @State private var isDropTargeted = false
 
     private var canRun: Bool {
-        !vm.isRunning
-            && !vm.taskInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasText = !vm.taskInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return !vm.isRunning
+            && (hasText || !vm.pendingAttachments.isEmpty)
             && !vm.workspacePath.isEmpty
     }
 
@@ -519,7 +564,7 @@ private struct Composer: View {
     /// 单块圆角输入容器：上方多行输入，下方「+ / 模型 / 发送」工具栏。
     private var composerBox: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if !vm.authorizedItems.isEmpty {
+            if !vm.pendingAttachments.isEmpty || !vm.authorizedItems.isEmpty {
                 attachmentChips
             }
 
@@ -566,7 +611,7 @@ private struct Composer: View {
         }
     }
 
-    /// 「+」入口：目前只提供文件上传，其他能力后续再扩展。
+    /// 「+」入口：上传文件、粘贴图片；其他能力后续再扩展。
     private var addMenu: some View {
         Menu {
             Button {
@@ -575,6 +620,13 @@ private struct Composer: View {
                 Label("Images and files", systemImage: "photo.on.rectangle.angled")
             }
             .keyboardShortcut("u", modifiers: .command)
+
+            Button {
+                vm.attachFromPasteboard()
+            } label: {
+                Label("Paste image", systemImage: "doc.on.clipboard")
+            }
+            .keyboardShortcut("v", modifiers: [.command, .shift])
         } label: {
             Image(systemName: "plus")
                 .font(.system(size: 13, weight: .medium))
@@ -621,6 +673,10 @@ private struct Composer: View {
     private var attachmentChips: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
+                ForEach(vm.pendingAttachments) { attachment in
+                    inlineAttachmentChip(attachment)
+                }
+
                 ForEach(vm.authorizedItems) { item in
                     HStack(spacing: 6) {
                         Image(systemName: item.isDirectory ? "folder.fill" : "doc.fill")
@@ -648,6 +704,47 @@ private struct Composer: View {
                 }
             }
         }
+    }
+
+    /// 内联附件 chip：有缩略图就展示缩略图（图片），否则退化为带图标的名字 chip。
+    @ViewBuilder
+    private func inlineAttachmentChip(_ attachment: ChatAttachment) -> some View {
+        HStack(spacing: 6) {
+            if let thumbnail = attachment.thumbnail, let image = Self.decodeImage(thumbnail) {
+                Image(nsImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: 28, height: 28)
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+            } else {
+                Image(systemName: "doc.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.purple)
+            }
+            Text(attachment.name)
+                .font(.caption.weight(.medium))
+                .lineLimit(1)
+            Button {
+                vm.removePendingAttachment(attachment.id)
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+            }
+            .buttonStyle(.plain)
+            .disabled(vm.isRunning)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .background(
+            RoundedRectangle(cornerRadius: 7)
+                .fill(Color.accentColor.opacity(0.12))
+        )
+    }
+
+    private static func decodeImage(_ base64: String) -> NSImage? {
+        guard let data = Data(base64Encoded: base64) else { return nil }
+        return NSImage(data: data)
     }
 }
 

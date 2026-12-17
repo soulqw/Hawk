@@ -91,6 +91,7 @@ struct AgentEngine: Sendable {
         task: String,
         history: [ChatMessage] = [],
         bootstrap: String = "",
+        attachments: [ChatAttachment] = [],
         systemPrompt: String? = nil,
         executor: @escaping Executor
     ) -> AsyncThrowingStream<AgentEvent, Error> {
@@ -101,6 +102,7 @@ struct AgentEngine: Sendable {
                         task: task,
                         history: history,
                         bootstrap: bootstrap,
+                        attachments: attachments,
                         systemPrompt: systemPrompt ?? Self.systemPrompt,
                         executor: executor,
                         emit: { continuation.yield($0) }
@@ -123,6 +125,7 @@ struct AgentEngine: Sendable {
         task: String,
         history: [ChatMessage],
         bootstrap: String,
+        attachments: [ChatAttachment],
         systemPrompt: String,
         executor: @escaping Executor,
         emit: @escaping @Sendable (AgentEvent) -> Void
@@ -158,7 +161,7 @@ struct AgentEngine: Sendable {
         var sessionHistoryRange: Range<Int>? = historyEnd > historyStart
             ? historyStart..<historyEnd
             : nil
-        messages.append(.user(task))
+        messages.append(.user(task, attachments: attachments))
         var emptyRetries = 0
         var unknownToolRetries = 0
         var repeatCounts: [String: Int] = [:]

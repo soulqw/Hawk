@@ -44,7 +44,14 @@ struct TranscriptView: View {
     private func row(_ item: TranscriptItem) -> some View {
         switch item.kind {
         case .user(let text):
-            MessageBubble(text: text, roleTitle: "你", symbol: "person.fill", tint: .accentColor, alignTrailing: true)
+            MessageBubble(
+                text: text,
+                attachments: item.attachments,
+                roleTitle: "你",
+                symbol: "person.fill",
+                tint: .accentColor,
+                alignTrailing: true
+            )
         case .assistant:
             // 模型中间过程属于内部细节，只在日志中心可见。
             EmptyView()
@@ -81,6 +88,7 @@ private struct EmptyHint: View {
 
 private struct MessageBubble: View {
     let text: String
+    var attachments: [ChatAttachment] = []
     let roleTitle: String
     let symbol: String
     let tint: Color
@@ -119,19 +127,62 @@ private struct MessageBubble: View {
                     .foregroundStyle(.tertiary)
                 if !alignTrailing { CopyButton(text: text) }
             }
-            Text(text)
-                .font(.system(size: 13))
-                .textSelection(.enabled)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(
-                    RoundedRectangle(cornerRadius: 8)
-                        .fill(tint.opacity(0.10))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .strokeBorder(tint.opacity(0.22), lineWidth: 1)
-                )
+
+            if !attachments.isEmpty {
+                attachmentGrid
+            }
+
+            if !text.isEmpty {
+                Text(text)
+                    .font(.system(size: 13))
+                    .textSelection(.enabled)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8)
+                            .fill(tint.opacity(0.10))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .strokeBorder(tint.opacity(0.22), lineWidth: 1)
+                    )
+            }
+        }
+    }
+
+    /// 附件缩略图：图片展示缩略图，其他模态退化为带图标的名字 chip。
+    private var attachmentGrid: some View {
+        HStack(spacing: 6) {
+            ForEach(attachments) { attachment in
+                if let thumbnail = attachment.thumbnail,
+                   let data = Data(base64Encoded: thumbnail),
+                   let image = NSImage(data: data) {
+                    Image(nsImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: 84, height: 84)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                        )
+                } else {
+                    HStack(spacing: 6) {
+                        Image(systemName: "doc.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.purple)
+                        Text(attachment.name)
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7)
+                            .fill(tint.opacity(0.10))
+                    )
+                }
+            }
         }
     }
 }
