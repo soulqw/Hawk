@@ -2,7 +2,7 @@ import SwiftUI
 
 struct SkillsView: View {
     @Bindable var vm: AppViewModel
-    @Environment(\.dismiss) private var dismiss
+    let onClose: () -> Void
     @State private var selection: RegisteredSkill.ID?
 
     private var selectedSkill: RegisteredSkill? {
@@ -28,9 +28,16 @@ struct SkillsView: View {
         }
     }
 
-    /// 顶部条：左侧标题，右侧「定位 Skill 目录」与关闭按钮。
+    /// 顶部条：左侧返回按钮，右侧「定位 Skill 目录」与刷新。
     private var headerBar: some View {
         HStack(spacing: 8) {
+            Button(action: onClose) {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 12, weight: .semibold))
+            }
+            .buttonStyle(.plain)
+            .help("返回设置")
+
             Image(systemName: "sparkles.rectangle.stack")
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
@@ -58,18 +65,6 @@ struct SkillsView: View {
             }
             .controlSize(.small)
             .help("在访达中定位当前选中 Skill 所在目录")
-
-            Button {
-                dismiss()
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.system(size: 14))
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-            .help("关闭")
-            .keyboardShortcut(.cancelAction)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)

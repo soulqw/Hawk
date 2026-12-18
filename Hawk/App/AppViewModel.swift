@@ -32,6 +32,10 @@ struct AppSettings: Codable, Equatable, Sendable {
     var contextCharBudget: Int = 16000
     /// 超预算时是否自动裁剪更早的历史。
     var autoTrimContext: Bool = true
+    /// 生命周期 Hook 是否在沙箱中执行（禁止文件写入）。
+    var hooksRunInSandbox: Bool = false
+    /// 是否允许 Hawk 发送系统通知（用户手动总开关，独立于系统授权）。
+    var notificationsEnabled: Bool = true
 }
 
 /// 选择器里「最近使用」置顶项：记录模型所属服务，便于跨服务快速回切。
@@ -213,6 +217,16 @@ final class AppViewModel {
     var contextTurnLimit: Int = 6
     var contextCharBudget: Int = 16000
     var autoTrimContext: Bool = true
+    var hooksRunInSandbox: Bool = false
+    /// 是否允许 Hawk 发送系统通知（用户手动总开关）。
+    var notificationsEnabled: Bool = true
+
+    // MARK: 生命周期 Hook
+
+    /// 三层配置合并后的最终 Hook 列表（内置 < 全局 < 项目），供设置面板展示。
+    var resolvedHooks: [ResolvedHook] = []
+    /// 最近的 Hook 执行记录，供「查看执行日志」回溯。
+    var hookLogs: [HookExecutionRecord] = []
 
     // MARK: 会话
 
@@ -271,6 +285,9 @@ final class AppViewModel {
         }
         archivedSessions = sessions.filter { $0.id != session.id }
         transcript = session.items
+
+        reloadHooks()
+        hookLogs = HookStore.loadLogs()
     }
 
     private static func loadStoredSettings() -> AppSettings {
@@ -362,7 +379,9 @@ final class AppViewModel {
             skillsLibraryPath: skillsLibraryPath,
             contextTurnLimit: contextTurnLimit,
             contextCharBudget: contextCharBudget,
-            autoTrimContext: autoTrimContext
+            autoTrimContext: autoTrimContext,
+            hooksRunInSandbox: hooksRunInSandbox,
+            notificationsEnabled: notificationsEnabled
         )
     }
 
@@ -376,6 +395,8 @@ final class AppViewModel {
         if !key.isEmpty {
             providerAPIKeys[providerID] = key
         }
+        // 通知开关一改就同步给通知器，无需等下次启动。
+        Notifier.shared.isManuallyEnabled = notificationsEnabled
         guard let data = try? JSONEncoder().encode(settings) else { return }
         UserDefaults.standard.set(data, forKey: Self.defaultsKey)
     }
@@ -400,10 +421,135 @@ final class AppViewModel {
         contextTurnLimit = saved.contextTurnLimit
         contextCharBudget = saved.contextCharBudget
         autoTrimContext = saved.autoTrimContext
+        hooksRunInSandbox = saved.hooksRunInSandbox
+        notificationsEnabled = saved.notificationsEnabled
+        // 手动总开关同步给通知器：关闭后 Hawk 自身不再发通知。
+        Notifier.shared.isManuallyEnabled = saved.notificationsEnabled
     }
 
     func resetToDefaults() {
         apply(AppSettings())
+    }
+
+    // MARK: - 生命周期 Hook
+
+    var hookStore: HookStore { HookStore(workspacePath: workspacePath) }
+
+    /// 重新合并三层配置。工作区变化或面板里改过配置后调用。
+    func reloadHooks() {
+        resolvedHooks = hookStore.resolved()
+    }
+
+    func hookConfig(for scope: HookScope) -> HookConfig {
+        hookStore.load(scope)
+    }
+
+    func upsertHook(_ definition: HookDefinition, event: HookEvent, scope: HookScope, replacing previousID: String?) throws {
+        try hookStore.upsert(definition, event: event, scope: scope, replacing: previousID)
+        reloadHooks()
+    }
+
+    func deleteHook(_ hook: ResolvedHook, scope: HookScope) throws {
+        try hookStore.remove(id: hook.id, event: hook.event, scope: scope)
+        reloadHooks()
+    }
+
+    /// 开关状态写到当前面板选中的作用域：在「项目」页关掉一条全局 Hook，
+    /// 就等于只对当前项目关闭它。
+    func setHookEnabled(_ hook: ResolvedHook, enabled: Bool, scope: HookScope) throws {
+        try hookStore.setEnabled(enabled, id: hook.id, scope: scope)
+        reloadHooks()
+    }
+
+    func importHooks(from url: URL, scope: HookScope) throws {
+        let data = try Data(contentsOf: url)
+        let incoming = try JSONDecoder().decode(HookConfig.self, from: data)
+        try hookStore.mergeImported(incoming, into: scope)
+        reloadHooks()
+    }
+
+    /// 读取某作用域配置文件的原文，供「编辑配置文件」直接展示。
+    /// 文件不存在或为空时给一份空配置模板，保证编辑器里始终有合法起点。
+    func hookConfigText(for scope: HookScope) -> String {
+        let path = hookStore.path(for: scope)
+        if let data = FileManager.default.contents(atPath: path),
+           let text = String(data: data, encoding: .utf8),
+           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return text
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        guard let data = try? encoder.encode(HookConfig()),
+              let text = String(data: data, encoding: .utf8) else { return "{}" }
+        return text
+    }
+
+    /// 用整份配置文本覆盖某作用域的配置文件；空白文本即清空全部自定义 Hook。
+    func replaceHookConfig(with text: String, scope: HookScope) throws {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let config: HookConfig
+        if trimmed.isEmpty {
+            config = HookConfig()
+        } else {
+            config = try JSONDecoder().decode(HookConfig.self, from: Data(trimmed.utf8))
+        }
+        try HookStore.write(config, to: hookStore.path(for: scope))
+        reloadHooks()
+    }
+
+    func revealHooksFile(for scope: HookScope) {
+        let path = hookStore.path(for: scope)
+        let url = URL(fileURLWithPath: path)
+        // 文件还不存在时先落一个空配置，保证「在访达中显示」有目标。
+        if !FileManager.default.fileExists(atPath: path) {
+            try? HookStore.write(HookConfig(), to: path)
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    func clearHookLogs() {
+        hookLogs = []
+        HookStore.writeLogs([])
+    }
+
+    /// 按事件触发 Hook。全部在执行队列里跑，绝不阻塞 agent 主循环。
+    private func fireHooks(event: HookEvent, summary: String, error: String?) {
+        let hooks = hookStore.enabledHooks(for: event)
+        guard !hooks.isEmpty else { return }
+
+        let payload = HookPayload(
+            event: event.rawValue,
+            sessionID: session.id.uuidString,
+            workspace: workspacePath,
+            model: resolvedModel,
+            summary: Self.singleLineSummary(summary),
+            error: error,
+            timestamp: ISO8601DateFormatter().string(from: Date())
+        )
+        let sandboxed = hooksRunInSandbox
+
+        Task { [weak self] in
+            let records = await HookRunner.run(hooks, payload: payload, sandboxed: sandboxed)
+            guard let self else { return }
+            self.appendHookLogs(records)
+        }
+    }
+
+    private func appendHookLogs(_ records: [HookExecutionRecord]) {
+        guard !records.isEmpty else { return }
+        hookLogs = Array((hookLogs + records).suffix(200))
+        HookStore.writeLogs(hookLogs)
+    }
+
+    /// 通知里只适合放一行短文本，这里把最终结果压成一行并截断。
+    private static func singleLineSummary(_ text: String, limit: Int = 160) -> String {
+        let oneLine = text
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first(where: { !$0.isEmpty })
+            ?? "任务已完成"
+        guard oneLine.count > limit else { return oneLine }
+        return String(oneLine.prefix(limit)) + "…"
     }
 
     // MARK: - 会话与上下文
@@ -831,6 +977,7 @@ final class AppViewModel {
             statusMessage = "工作区：\(url.lastPathComponent)"
             runPhaseDetail = "当前工作区：\(url.lastPathComponent)"
             refreshSkills()
+            reloadHooks()
         }
     }
 
@@ -2081,6 +2228,27 @@ final class AppViewModel {
         resolvePending(approved: false)
     }
 
+    /// 审批弹窗里的「总是允许」：放行当前命令，并把这个可执行文件加入「追加放行」白名单，
+    /// 之后同类命令自动通过。偏好会在设置面板里同步显示，也能随时改。
+    func approvePendingAlways() {
+        if let request = pendingApproval,
+           case .execute(.command(let command, _, _)) = request.intent,
+           let program = SafetyGuard.shellSplit(command)?.first,
+           !program.isEmpty {
+            rememberAllowedCommand(program)
+        }
+        resolvePending(approved: true)
+    }
+
+    /// 把命令加入白名单（设置里的「追加放行的命令」），并立即落盘。
+    private func rememberAllowedCommand(_ command: String) {
+        var lines = splitLines(extraAllowedText)
+        guard !lines.contains(command) else { return }
+        lines.append(command)
+        extraAllowedText = lines.joined(separator: "\n")
+        saveSettings()
+    }
+
     private func resolvePending(approved: Bool) {
         guard let request = pendingApproval else { return }
         pendingApproval = nil
@@ -2164,12 +2332,14 @@ final class AppViewModel {
             }
 
         case .finished(let text):
-            transcript.append(.summary(buildGroundedSummary(modelText: text)))
+            let result = buildGroundedSummary(modelText: text)
+            transcript.append(.summary(result))
             appendCurrentTurnSkillRate()
             streamingItemID = nil
             statusMessage = "执行完成"
             runPhaseTitle = "任务已完成"
             runPhaseDetail = "最终结果已经整理好了。"
+            fireHooks(event: .taskCompleted, summary: result, error: nil)
 
         case .failed(let text):
             transcript.append(.error(text))
@@ -2178,6 +2348,7 @@ final class AppViewModel {
             statusMessage = "执行失败"
             runPhaseTitle = "执行失败"
             runPhaseDetail = brief(text)
+            fireHooks(event: .taskFailed, summary: text, error: text)
         }
         touch()
     }
@@ -2511,7 +2682,7 @@ final class AppViewModel {
 当前命令没有自动执行，原因：
 \(result.output)
 
-如果你确认这是本次任务必须执行的命令，可以选择继续。客户端只会放行这一次，不会永久修改安全规则。
+「继续执行这一次」只放行本次；「总是允许」会把它加入白名单，之后同类命令自动通过（可在设置里修改）。
 """,
             confirmTitle: "继续执行这一次",
             intent: .execute(action),

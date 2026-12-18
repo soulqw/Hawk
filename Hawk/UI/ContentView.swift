@@ -5,15 +5,13 @@ struct ContentView: View {
     @State private var vm = AppViewModel()
     @State private var showingSettings = false
     @State private var showingLogs = false
-    @State private var showingSkills = false
     @State private var showingContext = false
 
     var body: some View {
         NavigationSplitView {
             SidebarView(
                 vm: vm,
-                onOpenSettings: { showingSettings = true },
-                onOpenSkills: { showingSkills = true }
+                onOpenSettings: { showingSettings = true }
             )
                 .navigationSplitViewColumnWidth(min: 210, ideal: 250, max: 320)
         } detail: {
@@ -23,17 +21,13 @@ struct ContentView: View {
             ModalSheet(title: "设置", onClose: { showingSettings = false }) {
                 SettingsView(vm: vm)
             }
-            .frame(minWidth: 560, minHeight: 620)
+            .frame(minWidth: 720, minHeight: 620)
         }
         .sheet(isPresented: $showingLogs) {
             ModalSheet(title: "运行日志", onClose: { showingLogs = false }) {
                 LogCenterView(vm: vm)
             }
             .frame(minWidth: 760, minHeight: 620)
-        }
-        .sheet(isPresented: $showingSkills) {
-            SkillsView(vm: vm)
-                .frame(minWidth: 720, minHeight: 560)
         }
         .sheet(isPresented: $showingContext) {
             ModalSheet(title: "上下文管理", onClose: { showingContext = false }) {
@@ -50,7 +44,8 @@ struct ContentView: View {
             ApprovalSheet(
                 request: request,
                 onApprove: { vm.approvePending() },
-                onDeny: { vm.denyPending() }
+                onDeny: { vm.denyPending() },
+                onAlwaysAllow: { vm.approvePendingAlways() }
             )
         }
         .sheet(
@@ -851,7 +846,6 @@ private final class PlaceholderTextView: NSTextView {
 private struct SidebarView: View {
     @Bindable var vm: AppViewModel
     let onOpenSettings: () -> Void
-    let onOpenSkills: () -> Void
 
     var body: some View {
         List {
@@ -877,22 +871,29 @@ private struct SidebarView: View {
                     .help("新增会话")
                 }
             }
-
-            Section("Skill") {
-                Button(action: onOpenSkills) {
-                    Label("打开技能中心", systemImage: "sparkles.rectangle.stack")
-                }
-                .buttonStyle(.plain)
-            }
-
-            Section("设置") {
-                Button(action: onOpenSettings) {
-                    Label("打开设置", systemImage: "slider.horizontal.3")
-                }
-                .buttonStyle(.plain)
-            }
         }
         .listStyle(.sidebar)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            settingsFooter
+        }
+    }
+
+    /// 侧边栏最下方的「设置」入口：不带分组标题，仅一个入口按钮。
+    private var settingsFooter: some View {
+        VStack(spacing: 0) {
+            Divider()
+            Button(action: onOpenSettings) {
+                Label("设置", systemImage: "gearshape")
+                    .font(.system(size: 12))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 6)
+        }
     }
 }
 
@@ -1001,6 +1002,14 @@ private struct ApprovalSheet: View {
     let request: ApprovalRequest
     let onApprove: () -> Void
     let onDeny: () -> Void
+    /// 「总是允许」：放行并把命令加入白名单。仅命令类审批需要，其余传 nil。
+    let onAlwaysAllow: (() -> Void)?
+
+    /// 只有命令被策略拦截时才提供「总是允许」。
+    private var isCommandApproval: Bool {
+        if case .execute(.command(_, _, _)) = request.intent { return true }
+        return false
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -1072,6 +1081,10 @@ private struct ApprovalSheet: View {
                 Spacer()
                 Button("拒绝", role: .cancel) { onDeny() }
                     .keyboardShortcut(.escape, modifiers: [])
+                if isCommandApproval, let onAlwaysAllow {
+                    Button("总是允许") { onAlwaysAllow() }
+                        .help("放行并把它加入白名单，之后同类命令自动通过（可在设置里修改）")
+                }
                 Button(request.confirmTitle) { onApprove() }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.return, modifiers: [])

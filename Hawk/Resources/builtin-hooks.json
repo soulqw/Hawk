@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "hooks": {
+    "TaskCompleted": [
+      {
+        "id": "hawk.builtin.notify-task-completed",
+        "description": "任务完成后发送 macOS 系统通知",
+        "native": "notify",
+        "command": "系统通知",
+        "timeout": 10
+      }
+    ],
+    "TaskFailed": [
+      {
+        "id": "hawk.builtin.notify-task-failed",
+        "description": "任务失败后发送 macOS 系统通知",
+        "native": "notify",
+        "command": "系统通知",
+        "timeout": 10
+      }
+    ]
+  }
+}

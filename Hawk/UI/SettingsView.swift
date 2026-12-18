@@ -1,19 +1,153 @@
+import AppKit
 import SwiftUI
+import UserNotifications
 
 /// 右侧检视器：所有可调参数集中在这里。
 struct SettingsView: View {
     @Bindable var vm: AppViewModel
+    @State private var showHooks = false
+    @State private var showSkills = false
+    @State private var showGeneral = false
+    @State private var showNotification = false
 
     var body: some View {
+        Group {
+            if showHooks {
+                HooksView(vm: vm, onClose: { showHooks = false })
+            } else if showSkills {
+                SkillsView(vm: vm, onClose: { showSkills = false })
+            } else if showNotification {
+                notificationPanel
+            } else if showGeneral {
+                generalPanel
+            } else {
+                rootForm
+            }
+        }
+        .navigationTitle(navigationTitle)
+    }
+
+    private var navigationTitle: String {
+        if showHooks { return "Hooks" }
+        if showSkills { return "Skill" }
+        if showNotification { return "通知" }
+        if showGeneral { return "模型与运行" }
+        return "设置"
+    }
+
+    // MARK: - 设置首层（二级入口）
+
+    /// 设置首层：只列入口，点进去才是具体配置。
+    private var rootForm: some View {
         Form {
-            serviceSection
-            modelsSection
-            runSection
-            workspaceSection
-            safetySection
+            Section {
+                entryRow(
+                    title: "通知",
+                    subtitle: "查看系统通知权限，并控制是否发送通知",
+                    systemImage: "bell.badge"
+                ) { showNotification = true }
+
+                entryRow(
+                    title: "模型与运行",
+                    subtitle: "推理服务、我的模型、运行参数、工作区与安全",
+                    systemImage: "slider.horizontal.3"
+                ) { showGeneral = true }
+
+                entryRow(
+                    title: "Skill",
+                    subtitle: "查看已加载的 Skill 及其目录",
+                    systemImage: "sparkles.rectangle.stack"
+                ) { showSkills = true }
+
+                entryRow(
+                    title: "Hooks",
+                    subtitle: "在任务完成 / 失败等节点自动执行命令",
+                    systemImage: "bolt.circle"
+                ) { showHooks = true }
+            }
         }
         .formStyle(.grouped)
-        .navigationTitle("设置")
+    }
+
+    /// 一行入口：图标 + 标题 + 说明 + 右侧箭头。
+    private func entryRow(
+        title: String,
+        subtitle: String,
+        systemImage: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 14))
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 20)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title)
+                        .font(.system(size: 13))
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - 三级：模型与运行
+
+    private var generalPanel: some View {
+        VStack(spacing: 0) {
+            panelHeader(title: "模型与运行", systemImage: "slider.horizontal.3") { showGeneral = false }
+            Divider()
+            Form {
+                serviceSection
+                modelsSection
+                runSection
+                workspaceSection
+                safetySection
+            }
+            .formStyle(.grouped)
+        }
+    }
+
+    /// 三级面板顶栏：返回设置 + 标题。
+    private func panelHeader(title: String, systemImage: String, onBack: @escaping () -> Void) -> some View {
+        HStack(spacing: 8) {
+            Button(action: onBack) {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 12, weight: .semibold))
+            }
+            .buttonStyle(.plain)
+            .help("返回设置")
+
+            Image(systemName: systemImage)
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+            Text(title)
+                .font(.system(size: 13, weight: .semibold))
+
+            Spacer(minLength: 8)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.bar)
+    }
+
+    // MARK: - 三级：通知
+
+    private var notificationPanel: some View {
+        VStack(spacing: 0) {
+            panelHeader(title: "通知", systemImage: "bell.badge") { showNotification = false }
+            Divider()
+            NotificationSettingsPanel(vm: vm)
+        }
     }
 
     // MARK: - 推理服务
@@ -281,5 +415,125 @@ struct SettingsView: View {
 
             Button("恢复默认设置") { vm.resetToDefaults() }
         }
+    }
+}
+
+// MARK: - 通知设置
+
+/// 「通知」三级面板：上方展示系统授权状态并可按需申请，下方是 Hawk 自身的手动总开关。
+private struct NotificationSettingsPanel: View {
+    @Bindable var vm: AppViewModel
+    @State private var status: UNAuthorizationStatus = .notDetermined
+    @State private var isRequesting = false
+
+    var body: some View {
+        Form {
+            Section("系统权限") {
+                HStack(spacing: 8) {
+                    Image(systemName: statusSymbol)
+                        .foregroundStyle(statusColor)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(statusTitle)
+                        Text(statusDetail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 8)
+                }
+
+                if status == .notDetermined {
+                    Button {
+                        requestPermission()
+                    } label: {
+                        Label("申请通知权限", systemImage: "bell.badge")
+                    }
+                    .disabled(isRequesting)
+                }
+
+                if status == .denied {
+                    Button {
+                        requestPermission()
+                    } label: {
+                        Label("重新申请通知权限", systemImage: "bell.badge")
+                    }
+                    .disabled(isRequesting)
+
+                    Button {
+                        openSystemNotificationSettings()
+                    } label: {
+                        Label("打开系统通知设置", systemImage: "gearshape")
+                    }
+                }
+            }
+
+            Section("Hawk 通知") {
+                Toggle("允许发送通知", isOn: $vm.notificationsEnabled)
+                Text("关闭后 Hawk 自身不再发送任何通知，与系统授权无关。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .task { await refreshStatus() }
+    }
+
+    // MARK: 状态展示
+
+    private var statusTitle: String {
+        switch status {
+        case .authorized, .provisional: return "已授予"
+        case .denied: return "已被拒绝"
+        case .notDetermined: return "未授予"
+        @unknown default: return "未知"
+        }
+    }
+
+    private var statusDetail: String {
+        switch status {
+        case .authorized, .provisional: return "系统允许 Hawk 发送通知。"
+        case .denied: return "请在 系统设置 → 通知 → Hawk 中手动允许。"
+        case .notDetermined: return "点下方按钮申请系统通知权限。"
+        @unknown default: return "无法获取系统通知授权状态。"
+        }
+    }
+
+    private var statusSymbol: String {
+        switch status {
+        case .authorized, .provisional: return "checkmark.circle.fill"
+        case .denied: return "xmark.circle.fill"
+        case .notDetermined: return "questionmark.circle.fill"
+        @unknown default: return "questionmark.circle.fill"
+        }
+    }
+
+    private var statusColor: Color {
+        switch status {
+        case .authorized, .provisional: return .green
+        case .denied: return .red
+        case .notDetermined: return .orange
+        @unknown default: return .secondary
+        }
+    }
+
+    // MARK: 动作
+
+    private func refreshStatus() async {
+        status = await Notifier.shared.currentStatus()
+    }
+
+    /// 申请系统通知权限：系统授予后把 Hawk 的手动开关也一并打开。
+    private func requestPermission() {
+        isRequesting = true
+        Task {
+            let granted = await Notifier.shared.requestAuthorization()
+            await refreshStatus()
+            if granted { vm.notificationsEnabled = true }
+            isRequesting = false
+        }
+    }
+
+    private func openSystemNotificationSettings() {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") else { return }
+        NSWorkspace.shared.open(url)
     }
 }
