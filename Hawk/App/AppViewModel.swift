@@ -228,6 +228,11 @@ final class AppViewModel {
     /// 最近的 Hook 执行记录，供「查看执行日志」回溯。
     var hookLogs: [HookExecutionRecord] = []
 
+    // MARK: MCP
+
+    /// 本地 MCP server 的生命周期管理器（状态在面板里实时可见）。
+    var mcpManager = MCPManager()
+
     // MARK: 会话
 
     /// 当前会话的完整记录（聊天 + 执行日志），会随任务推进实时落盘。

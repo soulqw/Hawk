@@ -6,6 +6,7 @@ import UserNotifications
 struct SettingsView: View {
     @Bindable var vm: AppViewModel
     @State private var showHooks = false
+    @State private var showMCP = false
     @State private var showSkills = false
     @State private var showGeneral = false
     @State private var showNotification = false
@@ -14,6 +15,8 @@ struct SettingsView: View {
         Group {
             if showHooks {
                 HooksView(vm: vm, onClose: { showHooks = false })
+            } else if showMCP {
+                MCPView(vm: vm, onClose: { showMCP = false })
             } else if showSkills {
                 SkillsView(vm: vm, onClose: { showSkills = false })
             } else if showNotification {
@@ -29,6 +32,7 @@ struct SettingsView: View {
 
     private var navigationTitle: String {
         if showHooks { return "Hooks" }
+        if showMCP { return "MCP" }
         if showSkills { return "Skill" }
         if showNotification { return "通知" }
         if showGeneral { return "模型与运行" }
@@ -64,6 +68,12 @@ struct SettingsView: View {
                     subtitle: "在任务完成 / 失败等节点自动执行命令",
                     systemImage: "bolt.circle"
                 ) { showHooks = true }
+
+                entryRow(
+                    title: "MCP",
+                    subtitle: "接入本地 MCP server，把外部工具提供给模型",
+                    systemImage: "puzzlepiece.extension"
+                ) { showMCP = true }
             }
         }
         .formStyle(.grouped)
