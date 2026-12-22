@@ -22,6 +22,11 @@ struct AgentEngine: Sendable {
     任务已经完成。请不要再调用任何工具，直接用中文给出简短总结：你做了哪些修改、验证结果如何。只输出总结文字。
     """
 
+    /// 用户拒绝工具调用时使用：立刻收尾，基于已有信息汇总，不再继续循环。
+    static let deniedPrompt = """
+    用户拒绝了刚才的工具调用，本次任务不再继续执行任何工具。请立刻停止调用工具，直接用中文简短总结：已经完成了哪些内容、被拒绝的是哪一步、还剩什么没有做。只输出总结文字。
+    """
+
     /// 模型反复发明工具时使用：彻底禁用工具，逼它把最终答案写成自然语言。
     static let answerPrompt = """
     请立刻停止输出任何工具调用或 JSON。直接针对用户最初的问题，用自然语言给出完整、可直接阅读的最终答案。
@@ -305,7 +310,7 @@ struct AgentEngine: Sendable {
 
             var textResults: [String] = []
 
-            for call in pending {
+            for (index, call) in pending.enumerated() {
                 try Task.checkCancellation()
 
                 guard let tool = call.tool else {
@@ -337,7 +342,12 @@ struct AgentEngine: Sendable {
                     tool: tool,
                     argumentsText: call.argumentsText,
                     summary: call.arguments?.objectValue.map { object in
-                        ToolInvocation(id: call.callID, tool: tool, arguments: .object(object)).summary
+                        ToolInvocation(
+                            id: call.callID,
+                            tool: tool,
+                            arguments: .object(object),
+                            rawToolName: tool == .mcp ? call.name : nil
+                        ).summary
                     } ?? ""
                 )
 
@@ -355,7 +365,12 @@ struct AgentEngine: Sendable {
                     continue
                 }
 
-                let invocation = ToolInvocation(id: call.callID, tool: tool, arguments: arguments)
+                let invocation = ToolInvocation(
+                    id: call.callID,
+                    tool: tool,
+                    arguments: arguments,
+                    rawToolName: tool == .mcp ? call.name : nil
+                )
                 emit(.toolStarted(run))
 
                 let result: ToolExecutionResult
@@ -374,6 +389,23 @@ struct AgentEngine: Sendable {
                 } else {
                     let header = "\(Self.resultPrefix)\(tool.rawValue)(\(call.argumentsText)) 的执行结果：\n"
                     textResults.append(header + String(result.output.prefix(outputLimit)))
+                }
+
+                // 用户拒绝调用后，跳过本轮剩余调用并直接收尾汇总，不再进入下一轮模型交互。
+                if result.status == .denied {
+                    if reply.usedNativeToolCalls {
+                        // native 方言要求每个 tool_call 都有配对的 tool 结果，否则下一轮请求会报错。
+                        for rest in pending[(index + 1)...] {
+                            messages.append(.toolResult("ERROR: 用户已拒绝后续工具调用，未执行。", callID: rest.callID))
+                        }
+                    }
+                    try await forceFinish(
+                        messages: messages,
+                        prompt: Self.deniedPrompt,
+                        notice: "用户拒绝了工具调用，已停止后续步骤并汇总当前结果",
+                        emit: emit
+                    )
+                    return
                 }
             }
 
@@ -673,13 +705,17 @@ struct AgentEngine: Sendable {
         let native = accumulators.keys.sorted().compactMap { key -> PendingCall? in
             guard let accumulator = accumulators[key], let name = accumulator.name else { return nil }
             let skillAlias = tools.skills.first(where: { $0.id == name })
-            let normalizedTool = AgentTool(rawValue: name) ?? (skillAlias == nil ? nil : .skill)
+            let isMCP = MCPToolName.isNamespaced(name) && tools.hasMCPTool(named: name)
+            let normalizedTool = AgentTool(rawValue: name)
+                ?? (skillAlias != nil ? .skill : (isMCP ? .mcp : nil))
             let normalizedArguments = skillAlias.map {
                 JSONValue.object(["id": .string($0.id)])
             }
             let argumentsText = normalizedArguments?.compactText ?? accumulator.arguments
+            // MCP 工具要保留原始命名空间名（用于反查 server 与工具），其余沿用归一化后的名字。
+            let callName = normalizedTool == .mcp ? name : (normalizedTool?.rawValue ?? name)
             return PendingCall(
-                name: normalizedTool?.rawValue ?? name,
+                name: callName,
                 tool: normalizedTool,
                 arguments: normalizedArguments ?? accumulationArguments(accumulator.arguments),
                 argumentsText: argumentsText,
@@ -700,7 +736,7 @@ struct AgentEngine: Sendable {
                 .enumerated()
                 .map { index, item in
                     PendingCall(
-                        name: item.tool.rawValue,
+                        name: item.rawName ?? item.tool.rawValue,
                         tool: item.tool,
                         arguments: item.arguments,
                         argumentsText: item.arguments.compactText,

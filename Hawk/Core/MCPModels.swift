@@ -61,11 +61,43 @@ enum MCPServerState: Equatable, Sendable {
 // MARK: - 工具描述
 
 /// 一个 MCP server 暴露出来的工具（对应 MCP 的 Tools primitive）。
-struct MCPToolDescriptor: Codable, Hashable, Sendable, Identifiable {
+///
+/// `inputSchema` 原样保留 `tools/list` 返回的 JSON Schema，这样把它转成给模型看的
+/// function 定义时不会丢失参数结构。
+struct MCPToolDescriptor: Equatable, Sendable, Identifiable {
     var name: String
     var description: String?
+    var inputSchema: JSONValue?
 
     var id: String { name }
+}
+
+// MARK: - Agent 集成
+
+/// MCP 工具在 agent 里的命名空间工具：`mcp__<server>__<tool>`。
+///
+/// 模型侧的工具名与本地内置工具（`read_file` 等）处在同一命名空间，必须加前缀防冲突；
+/// 反查时交给 `MCPManager` 用运行中的工具表匹配，避免 server id / 工具名里含下划线造成解析歧义。
+enum MCPToolName {
+    static let prefix = "mcp__"
+
+    static func make(serverID: String, tool: String) -> String {
+        "\(prefix)\(serverID)__\(tool)"
+    }
+
+    static func isNamespaced(_ name: String) -> Bool {
+        name.hasPrefix(prefix)
+    }
+}
+
+/// 一个 ready server 暴露的工具，连同命名空间名与 inputSchema，供 `AgentTools` 注册与生成 schema。
+struct MCPAgentTool: Equatable, Sendable {
+    /// 命名空间名：`mcp__<server>__<tool>`。
+    var name: String
+    var description: String
+    var inputSchema: JSONValue?
+    var serverID: String
+    var toolName: String
 }
 
 // MARK: - 服务器配置
@@ -110,14 +142,19 @@ struct MCPServerEntry: Codable, Hashable, Sendable {
 /// `mcp.json` 文件结构。
 ///
 /// 刻意采用通用 `mcpServers` 的形状：`mcpServers` 这一段可与其他客户端（Claude Desktop、
-/// Cursor、Trae）互相复制粘贴，Hawk 额外用同级的 `disabled` 记录开关状态，不影响互导。
+/// Cursor、Trae）互相复制粘贴，Hawk 额外用同级的 `disabled`（开关）记录 Hawk 侧的状态，
+/// 不影响互导。
 struct MCPConfigFile: Codable, Sendable {
     var version: Int
     /// 被用户关闭的 server id。缺省即视为启用。
     var disabled: [String]?
     var mcpServers: [String: MCPServerEntry]
 
-    init(version: Int = 1, disabled: [String]? = nil, mcpServers: [String: MCPServerEntry] = [:]) {
+    init(
+        version: Int = 1,
+        disabled: [String]? = nil,
+        mcpServers: [String: MCPServerEntry] = [:]
+    ) {
         self.version = version
         self.disabled = disabled
         self.mcpServers = mcpServers

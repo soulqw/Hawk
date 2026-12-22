@@ -16,7 +16,6 @@ struct AppSettings: Codable, Equatable, Sendable {
     var dialect: String = ToolDialect.auto.rawValue
     var workspacePath: String = ""
     var allowWrite: Bool = true
-    var requireApproval: Bool = false
     var maxSteps: Int = 25
     var temperature: Double = 0.1
     var timeout: Double = 300
@@ -180,7 +179,6 @@ final class AppViewModel {
     var dialect: ToolDialect = .auto
     var workspacePath: String = ""
     var allowWrite: Bool = true
-    var requireApproval: Bool = false
     var maxSteps: Int = 25
     var temperature: Double = 0.1
     var timeout: Double = 300
@@ -374,7 +372,6 @@ final class AppViewModel {
             dialect: dialect.rawValue,
             workspacePath: workspacePath,
             allowWrite: allowWrite,
-            requireApproval: requireApproval,
             maxSteps: maxSteps,
             temperature: temperature,
             timeout: timeout,
@@ -415,7 +412,6 @@ final class AppViewModel {
         dialect = ToolDialect(rawValue: saved.dialect) ?? .auto
         workspacePath = saved.workspacePath
         allowWrite = saved.allowWrite
-        requireApproval = saved.requireApproval
         maxSteps = saved.maxSteps
         temperature = saved.temperature
         timeout = saved.timeout
@@ -2044,7 +2040,12 @@ final class AppViewModel {
             extraDangerous: extraDangerousPatterns,
             authorizedPaths: activeAuthorizedItems.map(\.path)
         )
-        let tools = AgentTools(safety: safety, workspace: safety.root, skills: currentTurnSkills)
+        let tools = AgentTools(
+            safety: safety,
+            workspace: safety.root,
+            skills: currentTurnSkills,
+            mcpTools: mcpManager.agentTools()
+        )
         let client = LLMClient(
             baseURL: resolvedBaseURL,
             apiKey: resolvedAPIKey,
@@ -2163,6 +2164,12 @@ final class AppViewModel {
     ) async -> ToolExecutionResult {
         var promptedPaths = Set<String>()
 
+        // MCP 工具完全在 workspace 沙箱之外运行，不经过同步的 plan/commit；
+        // 在这一层拦截，转交给 MCPManager 并走独立的审批闸门。
+        if invocation.tool == .mcp {
+            return await performMCPTool(invocation)
+        }
+
         while true {
             let currentTools = makeRuntimeTools(fallback: tools)
             let plan = await Task.detached(priority: .userInitiated) {
@@ -2215,6 +2222,33 @@ final class AppViewModel {
                     currentTools.commit(action)
                 }.value
             }
+        }
+    }
+
+    /// MCP 工具的执行：反查 server 与工具后调用外部进程。
+    private func performMCPTool(_ invocation: ToolInvocation) async -> ToolExecutionResult {
+        guard let namespaced = invocation.rawToolName,
+              let resolved = mcpManager.resolve(namespaced: namespaced) else {
+            return .failure("ERROR: MCP 工具不可用（\(invocation.summary)）。请确认对应 server 处于 Ready。")
+        }
+
+        runPhaseTitle = "正在调用 MCP 工具"
+        runPhaseDetail = "\(resolved.serverID) · \(resolved.tool)"
+        touch()
+
+        let arguments = (invocation.arguments.objectValue ?? [:]).mapValues(\.anyValue)
+        do {
+            let text = try await mcpManager.callTool(
+                serverID: resolved.serverID,
+                tool: resolved.tool,
+                arguments: arguments
+            )
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .ok(
+                "MCP 工具 \(resolved.serverID) · \(resolved.tool) 返回：\n\(trimmed.isEmpty ? "(无输出)" : trimmed)"
+            )
+        } catch {
+            return .failure("ERROR: MCP 调用失败（\(resolved.serverID) · \(resolved.tool)）：\(error.localizedDescription)")
         }
     }
 
@@ -2391,6 +2425,8 @@ final class AppViewModel {
             return invocation.summary.isEmpty ? "准备写入文件，请确认这次改动。" : "准备修改 \(invocation.summary)，请确认这次改动。"
         case .skill, .listDir, .readFile, .search:
             return actionDetail(for: invocation.tool, summary: invocation.summary)
+        case .mcp:
+            return invocation.summary.isEmpty ? "准备调用外部 MCP 工具，请确认。" : "准备调用 MCP 工具：\(invocation.summary)"
         }
     }
 
@@ -2408,6 +2444,8 @@ final class AppViewModel {
             return "正在搜索相关内容"
         case .runCommand:
             return "正在执行验证命令"
+        case .mcp:
+            return "正在调用 MCP 工具"
         }
     }
 
@@ -2426,6 +2464,8 @@ final class AppViewModel {
             return text.isEmpty ? "检索相关代码与关键字" : "搜索：\(text)"
         case .runCommand:
             return text.isEmpty ? "运行命令验证结果" : "执行：\(text)"
+        case .mcp:
+            return text.isEmpty ? "调用外部 MCP 工具" : "调用 MCP 工具：\(text)"
         }
     }
 
@@ -2739,7 +2779,7 @@ final class AppViewModel {
             return invocation.arguments["path"]?.stringValue
         case .search:
             return invocation.arguments["path"]?.stringValue ?? "."
-        case .runCommand:
+        case .runCommand, .mcp:
             return nil
         }
     }

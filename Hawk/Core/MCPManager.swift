@@ -53,6 +53,52 @@ final class MCPManager {
         }
     }
 
+    // MARK: - Agent 集成
+
+    /// 所有 ready server 的工具快照（带命名空间名与 inputSchema），供 agent 注册与生成 schema。
+    func agentTools() -> [MCPAgentTool] {
+        var result: [MCPAgentTool] = []
+        for server in servers {
+            guard case .ready(let tools) = state(for: server.id) else { continue }
+            for tool in tools {
+                result.append(
+                    MCPAgentTool(
+                        name: MCPToolName.make(serverID: server.id, tool: tool.name),
+                        description: tool.description ?? "",
+                        inputSchema: tool.inputSchema,
+                        serverID: server.id,
+                        toolName: tool.name
+                    )
+                )
+            }
+        }
+        return result
+    }
+
+    /// 按命名空间名反查 server 与原始工具名。
+    ///
+    /// 用运行中的工具表逐个比对，而不是按 `__` 切分字符串——server id 与工具名都可能含下划线，
+    /// 字符串解析会有歧义。
+    func resolve(namespaced: String) -> (serverID: String, tool: String)? {
+        for server in servers {
+            guard case .ready(let tools) = state(for: server.id) else { continue }
+            if let match = tools.first(where: {
+                MCPToolName.make(serverID: server.id, tool: $0.name) == namespaced
+            }) {
+                return (server.id, match.name)
+            }
+        }
+        return nil
+    }
+
+    /// 调用某个 server 的工具。server 必须处于 ready 状态。
+    func callTool(serverID: String, tool: String, arguments: [String: Any]) async throws -> String {
+        guard case .ready = state(for: serverID), let client = clients[serverID] else {
+            throw MCPError.notRunning
+        }
+        return try await client.callTool(name: tool, arguments: arguments)
+    }
+
     // MARK: - 开关
 
     func setEnabled(_ enabled: Bool, id: String) {

@@ -138,7 +138,11 @@ actor MCPClient {
         let tools = result["tools"] as? [[String: Any]] ?? []
         return tools.compactMap { item in
             guard let name = item["name"] as? String else { return nil }
-            return MCPToolDescriptor(name: name, description: item["description"] as? String)
+            return MCPToolDescriptor(
+                name: name,
+                description: item["description"] as? String,
+                inputSchema: item["inputSchema"].map(JSONValue.from)
+            )
         }
     }
 

@@ -165,17 +165,40 @@ struct MCPStore: Sendable {
         }
     }
 
-    /// 添加面板的默认占位内容，给用户一个可直接改的合法起点。
-    static func defaultTemplate() -> String {
-        """
-        {
-          "mcpServers": {
-            "filesystem": {
-              "command": "npx",
-              "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/dir"]
+    /// 在配置文件原文里定位某个 server 的整段 JSON（从 key 到对应对象结束），
+    /// 供「编辑此配置」时在编辑器里选中该项。
+    static func range(ofServer id: String, in text: String) -> Range<String.Index>? {
+        guard let encoded = try? JSONEncoder().encode(id),
+              let needle = String(data: encoded, encoding: .utf8),
+              let keyRange = text.range(of: needle) else { return nil }
+        // key 之后第一个 '{' 为对象起点，再做花括号配对（跳过字符串里的括号）找到结尾。
+        guard let openIndex = text[keyRange.upperBound...].firstIndex(of: "{") else { return nil }
+        var depth = 0
+        var index = openIndex
+        var inString = false
+        var escaped = false
+        while index < text.endIndex {
+            let character = text[index]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if character == "\\" {
+                    escaped = true
+                } else if character == "\"" {
+                    inString = false
+                }
+            } else if character == "\"" {
+                inString = true
+            } else if character == "{" {
+                depth += 1
+            } else if character == "}" {
+                depth -= 1
+                if depth == 0 {
+                    return keyRange.lowerBound..<text.index(after: index)
+                }
             }
-          }
+            index = text.index(after: index)
         }
-        """
+        return nil
     }
 }

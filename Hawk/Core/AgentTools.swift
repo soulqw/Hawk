@@ -78,25 +78,61 @@ struct AgentTools: Sendable {
     let safety: SafetyGuard
     let workspace: String
     let skills: [RegisteredSkill]
+    /// 本轮已就绪的 MCP 工具（带命名空间名与 inputSchema）。工具的实际执行不走这里，
+    /// 而是在 `AppViewModel.perform` 的异步路径里按前缀拦截，转交给 `MCPManager`。
+    let mcpTools: [MCPAgentTool]
 
-    init(safety: SafetyGuard, workspace: String, skills: [RegisteredSkill] = []) {
+    init(
+        safety: SafetyGuard,
+        workspace: String,
+        skills: [RegisteredSkill] = [],
+        mcpTools: [MCPAgentTool] = []
+    ) {
         self.safety = safety
         self.workspace = workspace
         self.skills = skills
+        self.mcpTools = mcpTools
     }
 
     var validToolNames: Set<String> {
         var names = Set(AgentTool.allCases.map(\.rawValue))
+        // `mcp` 只是 MCP 工具的承载项，不是模型可直接调用的名字。
+        names.remove(AgentTool.mcp.rawValue)
         if skills.isEmpty { names.remove(AgentTool.skill.rawValue) }
+        names.formUnion(mcpTools.map(\.name))
         return names
     }
 
     var schemas: [[String: Any]] {
-        Self.schemas(for: skills)
+        schemas(includeSkills: true)
+    }
+
+    /// 该命名空间名是否对应本轮就绪的 MCP 工具。
+    func hasMCPTool(named name: String) -> Bool {
+        mcpTools.contains { $0.name == name }
     }
 
     func schemas(includeSkills: Bool) -> [[String: Any]] {
-        Self.schemas(for: includeSkills ? skills : [])
+        Self.schemas(for: includeSkills ? skills : []) + mcpSchemas
+    }
+
+    /// 把 MCP 工具的 inputSchema 原样转成发给模型的 function 定义。
+    private var mcpSchemas: [[String: Any]] {
+        mcpTools.map { tool in
+            let parameters = tool.inputSchema?.anyValue
+                ?? ["type": "object", "properties": [String: Any]()]
+            let description = tool.description.isEmpty
+                ? "来自 MCP server「\(tool.serverID)」的外部工具 \(tool.toolName)。"
+                : tool.description
+            return [
+                "type": "function",
+                "function": [
+                    "name": tool.name,
+                    "description": description,
+                    "parameters": parameters,
+                ],
+            ]
+        }
     }
 
     // MARK: - 判定
@@ -168,6 +204,11 @@ struct AgentTools: Sendable {
                     nil
                 )
             }
+
+        case .mcp:
+            // MCP 工具不在这里执行：`AppViewModel.perform` 会在调用 plan 之前按前缀拦截，
+            // 转交给 MCPManager。这里只是保证 switch 完整。
+            return .ready(.failure("ERROR: MCP 工具需经由 MCP 通道执行。"))
         }
     }
 

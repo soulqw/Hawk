@@ -17,6 +17,20 @@ enum ToolCallRecovery {
     struct Recovered: Equatable, Sendable {
         var tool: AgentTool
         var arguments: JSONValue
+        /// MCP 工具的原始命名空间名（`tool == .mcp` 时非空）。
+        var rawName: String? = nil
+    }
+
+    /// 把模型写出的工具名解析成内部工具。命名空间名（`mcp__...`）映射到 `.mcp` 承载，
+    /// 并保留原始名用于后续反查 server 与工具。
+    private static func resolveToolName(
+        _ name: String,
+        validTools: Set<String>
+    ) -> (tool: AgentTool, mcpRawName: String?)? {
+        guard validTools.contains(name) else { return nil }
+        if MCPToolName.isNamespaced(name) { return (.mcp, name) }
+        guard let tool = AgentTool(rawValue: name) else { return nil }
+        return (tool, nil)
     }
 
     private static let nameKeys = ["name", "tool", "tool_name", "function"]
@@ -232,7 +246,7 @@ enum ToolCallRecovery {
             }
         }
 
-        guard let name = rawName, validTools.contains(name), let tool = AgentTool(rawValue: name) else {
+        guard let name = rawName, let resolvedName = resolveToolName(name, validTools: validTools) else {
             return nil
         }
 
@@ -250,7 +264,7 @@ enum ToolCallRecovery {
         }
         guard case .object = resolved else { return nil }
 
-        return Recovered(tool: tool, arguments: resolved)
+        return Recovered(tool: resolvedName.tool, arguments: resolved, rawName: resolvedName.mcpRawName)
     }
 
     // MARK: - 函数调用写法
@@ -267,16 +281,16 @@ enum ToolCallRecovery {
                   let argsRange = Range(match.range(at: 2), in: text) else { continue }
 
             let name = String(text[nameRange])
-            guard validTools.contains(name), let tool = AgentTool(rawValue: name) else { continue }
+            guard let resolvedName = resolveToolName(name, validTools: validTools) else { continue }
 
             let rawArguments = String(text[argsRange]).trimmingCharacters(in: .whitespacesAndNewlines)
             if rawArguments.isEmpty {
-                results.append(Recovered(tool: tool, arguments: .object([:])))
+                results.append(Recovered(tool: resolvedName.tool, arguments: .object([:]), rawName: resolvedName.mcpRawName))
                 continue
             }
 
             guard let arguments = parseKeywordArguments(rawArguments) else { continue }
-            results.append(Recovered(tool: tool, arguments: .object(arguments)))
+            results.append(Recovered(tool: resolvedName.tool, arguments: .object(arguments), rawName: resolvedName.mcpRawName))
         }
 
         return results

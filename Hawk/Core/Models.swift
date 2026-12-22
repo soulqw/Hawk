@@ -148,13 +148,16 @@ enum AgentTool: String, CaseIterable, Sendable, Identifiable, Codable {
     case writeFile = "write_file"
     case search = "search"
     case runCommand = "run_cmd"
+    /// 外部 MCP server 工具的承载项：真实工具名（`mcp__<server>__<tool>`）随
+    /// `ToolInvocation.rawToolName` 一起传递。
+    case mcp = "mcp"
 
     var id: String { rawValue }
 
     /// 会改变磁盘状态的工具，需要走审批与 diff 预览。
     var isMutating: Bool {
         switch self {
-        case .writeFile, .editFile, .runCommand: return true
+        case .writeFile, .editFile, .runCommand, .mcp: return true
         case .skill, .listDir, .readFile, .search: return false
         }
     }
@@ -168,6 +171,7 @@ enum AgentTool: String, CaseIterable, Sendable, Identifiable, Codable {
         case .writeFile: return "写入文件"
         case .search: return "搜索"
         case .runCommand: return "执行命令"
+        case .mcp: return "MCP 工具"
         }
     }
 
@@ -180,6 +184,7 @@ enum AgentTool: String, CaseIterable, Sendable, Identifiable, Codable {
         case .writeFile: return "square.and.arrow.down"
         case .search: return "magnifyingglass"
         case .runCommand: return "terminal"
+        case .mcp: return "puzzlepiece.extension"
         }
     }
 }
@@ -189,6 +194,8 @@ struct ToolInvocation: Identifiable, Equatable, Sendable {
     var id: String
     var tool: AgentTool
     var arguments: JSONValue
+    /// MCP 工具的真实命名空间名（`mcp__<server>__<tool>`）；内置工具为 nil。
+    var rawToolName: String? = nil
 
     var argumentsText: String { arguments.compactText }
 
@@ -205,6 +212,8 @@ struct ToolInvocation: Identifiable, Equatable, Sendable {
             return arguments["pattern"]?.stringValue ?? ""
         case .runCommand:
             return arguments["command"]?.stringValue ?? ""
+        case .mcp:
+            return rawToolName ?? ""
         }
     }
 }

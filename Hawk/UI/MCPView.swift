@@ -11,10 +11,11 @@ struct MCPView: View {
     @State private var transport: MCPTransport = .local
     @State private var expanded: Set<String> = []
     @State private var showingManual = false
-    @State private var manualText = MCPStore.defaultTemplate()
+    @State private var manualText = ""
     @State private var manualError: String?
     @State private var showingConfigEditor = false
     @State private var configText = ""
+    @State private var configSelection: TextSelection?
     @State private var errorMessage: String?
 
     private var manager: MCPManager { vm.mcpManager }
@@ -42,6 +43,7 @@ struct MCPView: View {
         .sheet(isPresented: $showingConfigEditor) {
             MCPConfigEditorSheet(
                 text: $configText,
+                selection: $configSelection,
                 onCancel: { showingConfigEditor = false },
                 onConfirm: confirmConfigEditor
             )
@@ -79,23 +81,20 @@ struct MCPView: View {
             .labelsHidden()
             .frame(width: 160)
 
-            Menu {
-                Button {
-                    manualText = MCPStore.defaultTemplate()
-                    manualError = nil
-                    showingManual = true
-                } label: {
-                    Label("Configure Manually", systemImage: "square.and.pencil")
-                }
+            Button {
+                manualText = ""
+                manualError = nil
+                showingManual = true
             } label: {
                 Label("Add", systemImage: "plus")
             }
-            .menuStyle(.borderlessButton)
+            .buttonStyle(.borderless)
             .fixedSize()
 
             Menu {
                 Button {
                     configText = manager.configText()
+                    configSelection = nil
                     showingConfigEditor = true
                 } label: {
                     Label("编辑配置文件", systemImage: "square.and.pencil")
@@ -132,7 +131,7 @@ struct MCPView: View {
                 }
             }
 
-            Section("本地 Server") {
+            Section("Server List") {
                 if manager.servers.isEmpty {
                     emptyHint
                 } else {
@@ -144,6 +143,7 @@ struct MCPView: View {
                             onToggle: { manager.setEnabled($0, id: server.id) },
                             onRetry: { manager.retry(id: server.id) },
                             onDelete: { manager.remove(id: server.id) },
+                            onEditConfig: { editServerConfig(server.id) },
                             onToggleExpand: { toggleExpanded(server.id) }
                         )
                     }
@@ -196,6 +196,17 @@ struct MCPView: View {
         }
     }
 
+    /// 打开配置文件编辑器，并把光标选中该 server 对应的 JSON 段。
+    private func editServerConfig(_ id: String) {
+        configText = manager.configText()
+        if let range = MCPStore.range(ofServer: id, in: configText) {
+            configSelection = TextSelection(range: range)
+        } else {
+            configSelection = nil
+        }
+        showingConfigEditor = true
+    }
+
     private func confirmManual() {
         do {
             try manager.addServers(fromText: manualText)
@@ -226,6 +237,7 @@ private struct MCPServerRow: View {
     let onToggle: (Bool) -> Void
     let onRetry: () -> Void
     let onDelete: () -> Void
+    let onEditConfig: () -> Void
     let onToggleExpand: () -> Void
 
     var body: some View {
@@ -252,27 +264,34 @@ private struct MCPServerRow: View {
 
                 Spacer(minLength: 6)
 
-                if !state.tools.isEmpty {
-                    Button(action: onToggleExpand) {
-                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                HStack(spacing: 8) {
+                    if !state.tools.isEmpty {
+                        Button(action: onToggleExpand) {
+                            Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        }
+                        .buttonStyle(.borderless)
+                        .help("查看工具")
+                    }
+                    Button(action: onEditConfig) {
+                        Image(systemName: "pencil")
                     }
                     .buttonStyle(.borderless)
-                    .help("查看工具")
-                }
-                Button(action: onRetry) {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .buttonStyle(.borderless)
-                .help("重新启动")
-                Button(action: onDelete) {
-                    Image(systemName: "trash")
-                }
-                .buttonStyle(.borderless)
-                .help("删除")
+                    .help("在配置文件里编辑这个 server")
+                    Button(action: onRetry) {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("重新启动")
+                    Button(action: onDelete) {
+                        Image(systemName: "trash")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("删除")
 
-                Toggle("", isOn: Binding(get: { state != .disabled }, set: onToggle))
-                    .labelsHidden()
-                    .toggleStyle(.switch)
+                    Toggle("", isOn: Binding(get: { state != .disabled }, set: onToggle))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                }
             }
 
             if isExpanded, !state.tools.isEmpty {
@@ -414,6 +433,7 @@ private struct MCPManualConfigSheet: View {
 /// 「编辑配置文件」：直接编辑 `mcp.json` 原文。清空即视为删除全部 server。
 private struct MCPConfigEditorSheet: View {
     @Binding var text: String
+    @Binding var selection: TextSelection?
     let onCancel: () -> Void
     let onConfirm: () -> Void
 
@@ -440,7 +460,7 @@ private struct MCPConfigEditorSheet: View {
 
                 Divider()
 
-                TextEditor(text: $text)
+                TextEditor(text: $text, selection: $selection)
                     .font(.system(size: 12, design: .monospaced))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
