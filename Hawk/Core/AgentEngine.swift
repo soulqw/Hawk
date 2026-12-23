@@ -85,6 +85,25 @@ struct AgentEngine: Sendable {
     - 用中文回复。
     """
 
+    /// 仅 Manager 追加：界定它的 Manager 身份，并规定「有子 Agent 就优先派活」的协作范式。
+    static let orchestrationPrompt = """
+    多 Agent 编排（本会话里你是 Manager；这些工具只有你能用，子 Agent 不可用）：
+
+    你的身份是 Manager（调度者），不是执行者。
+    - 只要本会话已经创建了子 Agent，一线工作（写/改代码、跑测试、代码审查、检索排查等）就优先派给对应子 Agent；你负责理解需求、拆解、写清任务简报、派发、核对结果、向用户汇总，而不是自己动手把它做完。
+    - 只有在下列情况你才亲力亲为：没有合适的子 Agent 承接该工作；或只是一次极小的确认动作（例如读一个文件核对路径、回一句结论）。不要用「自己做更快」当借口跳过派发。
+
+    协作流程：
+    1. 接到需求先判断该派给谁：能用现有子 Agent 就直接派，缺角色才用 spawn_agent 新建。
+    2. spawn_agent 参数：name（简短唯一名称）、role（职责简报）、model（可留空沿用当前模型）。创建后要立刻把活派出去，不要只建不用。
+    3. assign_task 参数：agent（子 Agent 名称）、task（自包含的任务简报）。它会同步等待子 Agent 完成并返回结果摘要。子 Agent 拥有独立上下文、看不到你与用户的对话，因此简报里必须写清背景、目标、相关文件与验收标准。
+    4. 拿到结果后先核对，再决定下一步：需要继续就接着派（例如先派 reviewer 出审查结论，再把结论整理成规格交给 writer 落地），而不是自己把剩下的一线工作做完；全部结束后用一段话向用户汇总每个子 Agent 的实际产出与结论。
+
+    约定：
+    - assign_task 的返回里带 `- 状态：<token>（中文）`：done 表示该子任务已完成，可继续下一步；error 表示失败，可重试、改派或向用户说明卡点；idle 表示该次执行被取消。
+    - 不要重复创建同名子 Agent；能用一次 assign_task 完成就不要拆成多次。
+    """
+
     let client: any StreamingChatClient
     let tools: AgentTools
     let config: AgentRunConfig
@@ -155,8 +174,13 @@ struct AgentEngine: Sendable {
             }
         }
 
+        // Manager 追加编排提示，子 Agent 不注入（保证编排深度为 1）。
+        let effectiveSystemPrompt = tools.allowOrchestration
+            ? systemPrompt + "\n\n" + Self.orchestrationPrompt
+            : systemPrompt
+
         // 命中 Skill 时从干净上下文开始，避免旧答案盖过本轮指令。
-        var messages: [ChatMessage] = [.system(systemPrompt)]
+        var messages: [ChatMessage] = [.system(effectiveSystemPrompt)]
         if !bootstrap.isEmpty {
             messages.append(.system(bootstrap))
         }

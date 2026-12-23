@@ -16,7 +16,7 @@ struct TranscriptView: View {
                         EmptyHint()
                     }
                     ForEach(vm.transcript) { item in
-                        row(item).id(item.id)
+                        TranscriptItemRow(item: item, vm: vm).id(item.id)
                     }
                     if vm.isRunning {
                         ProgressStatusCard(title: vm.runPhaseTitle, detail: vm.runPhaseDetail)
@@ -39,28 +39,77 @@ struct TranscriptView: View {
         }
         .background(Color(nsColor: .textBackgroundColor))
     }
+}
 
-    @ViewBuilder
-    private func row(_ item: TranscriptItem) -> some View {
+/// 转录渲染风格。主会话保持「黑盒」——只留用户输入与最终结果，过程走运行日志；
+/// 子 Agent 面板则用来观察执行过程。
+enum TranscriptStyle {
+    case conversation
+    case process
+}
+
+/// 只渲染转录列表本身（不含滚动容器与运行状态卡片），供分屏中的子 Agent 面板复用。
+struct TranscriptListView: View {
+    let items: [TranscriptItem]
+    @Bindable var vm: AppViewModel
+    var style: TranscriptStyle = .conversation
+
+    var body: some View {
+        LazyVStack(alignment: .leading, spacing: 14) {
+            if items.isEmpty {
+                Text(style == .process ? "还没有执行记录。" : "还没有记录。")
+                    .font(.callout)
+                    .foregroundStyle(.tertiary)
+                    .padding(.vertical, 12)
+            }
+            ForEach(items) { item in
+                TranscriptItemRow(item: item, vm: vm, style: style).id(item.id)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .textSelection(.enabled)
+    }
+}
+
+/// 单条转录的渲染：主会话与子 Agent 面板共用同一套外观，按 `style` 决定过程细节是否可见。
+struct TranscriptItemRow: View {
+    let item: TranscriptItem
+    @Bindable var vm: AppViewModel
+    var style: TranscriptStyle = .conversation
+
+    var body: some View {
         switch item.kind {
         case .user(let text):
-            MessageBubble(
-                text: text,
-                attachments: item.attachments,
-                roleTitle: "你",
-                symbol: "person.fill",
-                tint: .accentColor,
-                alignTrailing: true
-            )
-        case .assistant:
-            // 模型中间过程属于内部细节，只在日志中心可见。
-            EmptyView()
+            // 子 Agent 面板里的用户消息其实是 Manager 的派发简报，属于内部编排：
+            // 对用户黑盒（不显示），只在运行日志里回溯。
+            if style == .conversation {
+                MessageBubble(
+                    text: text,
+                    attachments: item.attachments,
+                    roleTitle: "你",
+                    symbol: "person.fill",
+                    tint: .accentColor,
+                    alignTrailing: true
+                )
+            }
+        case .assistant(let text):
+            // 模型中间输出：主会话隐藏；子 Agent 面板折叠展示，避免面板过长。
+            if style == .process {
+                CollapsibleStepRow(title: "模型输出", symbol: "text.bubble", text: text)
+            }
         case .thinking:
             EmptyView()
-        case .tool:
-            EmptyView()
-        case .notice:
-            EmptyView()
+        case .tool(let run):
+            // 工具调用属于执行过程：只在子 Agent 面板里以卡片呈现。
+            if style == .process {
+                ToolCard(run: run)
+            }
+        case .notice(let text):
+            // 阶段提示（技能路由/加载、回退等）：子 Agent 面板里的关键节点反馈。
+            if style == .process {
+                NoticeRow(text: text, symbol: "info.circle", tint: .orange)
+            }
         case .error(let text):
             ResultCard(vm: vm, title: "执行失败", text: text, tint: .red, isError: true)
         case .summary(let text):
@@ -150,7 +199,7 @@ private struct MessageBubble: View {
         }
     }
 
-    /// 附件缩略图：图片展示缩略图，其他模态退化为带图标的名字 chip。
+    /// 附件缩略图：图片展示缩略图，其他模态退化为带图标的名字/路径 chip。
     private var attachmentGrid: some View {
         HStack(spacing: 6) {
             ForEach(attachments) { attachment in
@@ -167,13 +216,15 @@ private struct MessageBubble: View {
                                 .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
                         )
                 } else {
+                    let isDirectory = attachment.mimeType == "inode/directory"
                     HStack(spacing: 6) {
-                        Image(systemName: "doc.fill")
+                        Image(systemName: isDirectory ? "folder.fill" : "doc.fill")
                             .font(.system(size: 11))
-                            .foregroundStyle(.purple)
+                            .foregroundStyle(isDirectory ? .blue : .purple)
                         Text(attachment.name)
                             .font(.caption.weight(.medium))
                             .lineLimit(1)
+                            .truncationMode(.middle)
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
@@ -181,9 +232,71 @@ private struct MessageBubble: View {
                         RoundedRectangle(cornerRadius: 7)
                             .fill(tint.opacity(0.10))
                     )
+                    .help(attachment.name)
                 }
             }
         }
+    }
+}
+
+/// 可折叠的阶段行：默认只显示一行标题 + 摘要，点击展开全文。
+/// 用于子 Agent 面板里的「模型输出」等中间细节，兼顾信息密度与可回溯。
+private struct CollapsibleStepRow: View {
+    let title: String
+    let symbol: String
+    let text: String
+    @State private var expanded = false
+
+    private var preview: String {
+        text.split(separator: "\n", omittingEmptySubsequences: true)
+            .first
+            .map(String.init)?
+            .trimmingCharacters(in: .whitespaces) ?? ""
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .bold))
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                        .foregroundStyle(.tertiary)
+
+                    Image(systemName: symbol)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 16)
+
+                    Text(title)
+                        .font(.system(size: 12, weight: .semibold))
+
+                    Text(preview)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 8)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if expanded {
+                Text(text)
+                    .font(.system(size: 12))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+            }
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.10), lineWidth: 1))
     }
 }
 

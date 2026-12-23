@@ -75,17 +75,16 @@ struct ApprovalRequest: Identifiable, Sendable {
     var change: FileChange?
 }
 
-struct AuthorizedItem: Identifiable, Equatable, Sendable {
-    let id: String
+struct AuthorizedItem: Identifiable, Equatable, Sendable, Codable {
     let path: String
     let isDirectory: Bool
 
     init(path: String, isDirectory: Bool) {
         self.path = path
         self.isDirectory = isDirectory
-        self.id = path
     }
 
+    var id: String { path }
     var name: String { (path as NSString).lastPathComponent }
 }
 
@@ -211,6 +210,9 @@ final class AppViewModel {
     /// 正在等待用户确认的工具条目 id：用于把中转区的对应工具行标成「等待确认」。
     var waitingApprovalRunID: UUID?
     var authorizedItems: [AuthorizedItem] = []
+    /// 本轮用户上传/选择、以「路径授权」方式附加的原始路径（内存态）。
+    /// 仅用于在对话气泡里如实展示「用户传了什么」，随下一轮发送后清空。
+    var pendingUploadedPaths: [String] = []
     /// 待发送的多模态附件（内存态，含原始字节），随下一轮请求内联给模型。
     var pendingAttachments: [ChatAttachment] = []
     var availableSkills: [RegisteredSkill] = []
@@ -242,6 +244,8 @@ final class AppViewModel {
     var session = ConversationSession()
     /// 历史会话（不含当前会话），按更新时间倒序。
     var archivedSessions: [ConversationSession] = []
+    /// 当前选中的 Agent：nil 表示主会话（Manager），否则为某个子 Agent 的 id。用于分屏高亮。
+    var selectedAgentID: UUID?
     /// 本轮任务在 `session.items` 中的起始下标，用于把「结果摘要」限定在本轮。
     private var currentTurnStart = 0
 
@@ -355,6 +359,30 @@ final class AppViewModel {
         let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty { return trimmed }
         return ProviderPreset.preset(for: providerID).defaultModel
+    }
+
+    /// 编辑子 Agent 时可选的全部模型：与当前服务一致（子 Agent 沿用会话的服务端点）。
+    /// 合并「我的模型」收藏 + 最近使用 + 当前服务在线列表，按模型名去重，展示名优先用在线列表。
+    var selectableModels: [RemoteModel] {
+        var result: [RemoteModel] = []
+        var seen = Set<String>()
+
+        func append(_ id: String, title: String?, badge: String?) {
+            guard !id.isEmpty, seen.insert(id).inserted else { return }
+            result.append(RemoteModel(id: id, title: title, badge: badge))
+        }
+
+        for fav in favoriteModels where fav.providerID == providerID {
+            append(fav.model, title: fav.title, badge: fav.badge)
+        }
+        for recent in recentModels where recent.providerID == providerID {
+            let hit = availableModels.first { $0.id == recent.model }
+            append(recent.model, title: hit?.title, badge: hit?.badge)
+        }
+        for item in availableModels {
+            append(item.id, title: item.title, badge: item.badge)
+        }
+        return result
     }
 
     /// 用户自定义的自动放行清单：留空表示尚未自定义（回落到内置默认）。
@@ -693,7 +721,9 @@ final class AppViewModel {
         guard !isRunning else { return }
         transcript = []
         session.items = []
+        session.agents = []
         session.title = "新会话"
+        selectedAgentID = nil
         streamingItemID = nil
         stepIndex = 0
         statusMessage = "上下文已清空"
@@ -725,6 +755,7 @@ final class AppViewModel {
         session = ConversationSession(workspacePath: workspacePath)
         transcript = []
         currentTurnStart = 0
+        selectedAgentID = nil
         UserDefaults.standard.set(session.id.uuidString, forKey: Self.currentSessionKey)
         streamingItemID = nil
         stepIndex = 0
@@ -751,6 +782,7 @@ final class AppViewModel {
         session = target
         transcript = target.items
         currentTurnStart = transcript.count
+        selectedAgentID = nil
         if !target.workspacePath.isEmpty { workspacePath = target.workspacePath }
         UserDefaults.standard.set(session.id.uuidString, forKey: Self.currentSessionKey)
         streamingItemID = nil
@@ -782,6 +814,85 @@ final class AppViewModel {
         let path = (sessionsRoot as NSString).appendingPathComponent("\(target.id.uuidString).json")
         try? FileManager.default.removeItem(atPath: path)
         statusMessage = "已删除会话「\(target.title)」"
+        touch()
+    }
+
+    /// 编辑某个会话下子 Agent 的配置（名称 / 描述 / 模型）。
+    /// 当前会话与已归档会话都支持，改完各自落盘。
+    func updateAgent(sessionID: UUID, agentID: UUID, name: String, role: String, model: String) {
+        guard !isRunning else { return }
+
+        let newName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !newName.isEmpty else { return }
+        let newRole = role.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        func apply(to agent: inout SessionAgent) {
+            agent.name = newName
+            agent.role = newRole
+            agent.model = newModel
+        }
+
+        if sessionID == session.id, let index = session.agents.firstIndex(where: { $0.id == agentID }) {
+            apply(to: &session.agents[index])
+            persistSession(bumpTimestamp: false)
+        } else if let sessionIndex = archivedSessions.firstIndex(where: { $0.id == sessionID }),
+                  let agentIndex = archivedSessions[sessionIndex].agents.firstIndex(where: { $0.id == agentID }) {
+            apply(to: &archivedSessions[sessionIndex].agents[agentIndex])
+            writeSessionToDisk(archivedSessions[sessionIndex])
+        } else {
+            return
+        }
+
+        statusMessage = "已更新子 Agent「\(newName)」"
+        touch()
+    }
+
+    /// 手动给当前会话添加一个子 Agent（用户从「+」菜单添加，属即时应答）。
+    /// 只作用于当前会话：追加后立即出现在分屏与后续派活清单里。
+    func createAgent(sessionID: UUID, name: String, role: String, model: String) {
+        guard !isRunning, sessionID == session.id else { return }
+
+        let newName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !newName.isEmpty else { return }
+        guard !session.agents.contains(where: { $0.name == newName }) else {
+            statusMessage = "已存在名为「\(newName)」的子 Agent"
+            touch()
+            return
+        }
+
+        let agent = SessionAgent(
+            name: newName,
+            role: role.trimmingCharacters(in: .whitespacesAndNewlines),
+            model: model.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        session.agents.append(agent)
+        selectedAgentID = agent.id
+        persistSession()
+        statusMessage = "已添加子 Agent「\(newName)」"
+        touch()
+    }
+
+    /// 删除某个会话下的子 Agent（连同它的转录与上下文）。
+    func deleteAgent(sessionID: UUID, agentID: UUID) {
+        guard !isRunning else { return }
+
+        let removedName: String
+        if sessionID == session.id, let index = session.agents.firstIndex(where: { $0.id == agentID }) {
+            removedName = session.agents[index].name
+            session.agents.remove(at: index)
+            if selectedAgentID == agentID { selectedAgentID = nil }
+            persistSession(bumpTimestamp: false)
+        } else if let sessionIndex = archivedSessions.firstIndex(where: { $0.id == sessionID }),
+                  let agentIndex = archivedSessions[sessionIndex].agents.firstIndex(where: { $0.id == agentID }) {
+            removedName = archivedSessions[sessionIndex].agents[agentIndex].name
+            archivedSessions[sessionIndex].agents.remove(at: agentIndex)
+            writeSessionToDisk(archivedSessions[sessionIndex])
+        } else {
+            return
+        }
+
+        statusMessage = "已删除子 Agent「\(removedName)」"
         touch()
     }
 
@@ -873,14 +984,37 @@ final class AppViewModel {
 
     /// 会话启动装载块只包含记忆。Skill 目录通过 `skill` 工具 schema 按需提供，正文由工具回传。
     private func buildBootstrap() -> String {
-        let memory = loadMemoryBlock()
-        guard !memory.isEmpty else { return "" }
-        return """
-        [记忆]
-        以下是本项目 / 全局的长期约束与偏好，在不与用户当前指令冲突的前提下遵守。
+        var blocks: [String] = []
 
-        \(memory)
-        """
+        // 已有子 Agent 清单：每轮都注入，让 Manager 无需靠记忆就知道谁在待命、该把新活派给谁。
+        if !session.agents.isEmpty {
+            let lines = session.agents.map { agent -> String in
+                let role = agent.role.isEmpty ? "（未指定职责）" : agent.role
+                return "- \(agent.name)：\(role)（状态：\(agent.status.label)）"
+            }
+            blocks.append("""
+            [已有子 Agent]
+            本会话中你已创建以下子 Agent（各有独立上下文）。你可以用 assign_task 把活派给它们。
+            新任务若属于它们的一线工作，就优先派发，不要自己动手做完；缺角色时再用 spawn_agent 新建。
+            \(lines.joined(separator: "\n"))
+            """)
+        }
+
+        // 本会话已授权路径（上传附件 / 手动授权落盘）：每轮注入，避免模型退化成相对路径或反复试探。
+        let grants = authorizedPathsPromptBlock(session.authorizedPaths)
+        if !grants.isEmpty { blocks.append(grants) }
+
+        let memory = loadMemoryBlock()
+        if !memory.isEmpty {
+            blocks.append("""
+            [记忆]
+            以下是本项目 / 全局的长期约束与偏好，在不与用户当前指令冲突的前提下遵守。
+
+            \(memory)
+            """)
+        }
+
+        return blocks.joined(separator: "\n\n")
     }
 
     /// 启动装载概览，供顶栏状态与上下文面板展示。
@@ -1042,6 +1176,12 @@ final class AppViewModel {
         }
         if !fallbackPaths.isEmpty {
             addAuthorizedURLs(fallbackPaths)
+            // 记录原始上传路径，供对话气泡如实回显（区别于自动扩展出的父目录授权）。
+            for url in fallbackPaths {
+                let path = SafetyGuard.normalize(url.path)
+                guard !path.isEmpty, !pendingUploadedPaths.contains(path) else { continue }
+                pendingUploadedPaths.append(path)
+            }
         }
 
         if unsupportedImageCount > 0 {
@@ -1051,6 +1191,20 @@ final class AppViewModel {
         } else if !inline.isEmpty {
             statusMessage = "已添加 \(inline.count) 张图片（将内联给模型）"
         }
+    }
+
+    /// 把上传的路径转成纯展示的附件 chip：只用于气泡回显，不随请求内联；
+    /// 路径权限本身通过会话授权 + 提示词注入生效。
+    private static func pathChip(_ path: String) -> ChatAttachment {
+        var isDirectory: ObjCBool = false
+        let exists = FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
+        return ChatAttachment(
+            kind: .other,
+            mimeType: (exists && isDirectory.boolValue) ? "inode/directory" : "application/octet-stream",
+            name: path,
+            data: nil,
+            thumbnail: nil
+        )
     }
 
     func removePendingAttachment(_ id: UUID) {
@@ -1147,6 +1301,11 @@ final class AppViewModel {
 
     func removeAuthorizedItem(id: String) {
         authorizedItems.removeAll { $0.id == id }
+        // 用户显式移除附件时，一并撤销会话级授权，避免权限残留到后续轮次。
+        session.authorizedPaths.removeAll { $0.id == id }
+        // 同一路径若还在本轮待发送列表里，也一并移除，免得气泡仍回显已撤销的项。
+        pendingUploadedPaths.removeAll { $0 == id }
+        persistSession()
         statusMessage = authorizedItems.isEmpty ? "已移除附件" : "已授权 \(authorizedItems.count) 个附件路径"
     }
 
@@ -1579,33 +1738,69 @@ final class AppViewModel {
 
     private func addAuthorizedURLs(_ urls: [URL]) {
         var merged = authorizedItems
+        var granted = session.authorizedPaths
 
         for url in urls {
             let path = SafetyGuard.normalize(url.path)
             guard !path.isEmpty, path != "." else { continue }
 
-            for item in expandForAuthorization(path) where !merged.contains(item) {
+            for item in expandForAuthorization(path) {
                 merged.append(item)
+                granted.append(item)
             }
         }
 
-        authorizedItems = merged.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+        authorizedItems = AppViewModel.dedupeAuthorized(merged)
+        // 上传/选择的路径同时落入会话级授权并落盘：跨轮次、跨子 Agent 长期有效。
+        session.authorizedPaths = AppViewModel.dedupeAuthorized(granted)
+        persistSession()
         statusMessage = authorizedItems.isEmpty ? "未附加额外文件" : "已授权 \(authorizedItems.count) 个附件路径"
     }
 
     private func addRuntimeAuthorizedURLs(_ urls: [URL]) {
         var merged = activeAuthorizedItems
+        var granted = session.authorizedPaths
 
         for url in urls {
             let path = SafetyGuard.normalize(url.path)
             guard !path.isEmpty, path != "." else { continue }
 
-            for item in expandForAuthorization(path) where !merged.contains(item) {
+            for item in expandForAuthorization(path) {
                 merged.append(item)
+                granted.append(item)
             }
         }
 
-        activeAuthorizedItems = merged.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+        activeAuthorizedItems = AppViewModel.dedupeAuthorized(merged)
+        // 「继续授权」同样落盘到会话，避免下一轮、以及后续子 Agent 再次被拦。
+        session.authorizedPaths = AppViewModel.dedupeAuthorized(granted)
+        persistSession()
+    }
+
+    /// 按路径去重（同一路径保留目录形态优先）并稳定排序，用于会话级授权累加。
+    private static func dedupeAuthorized(_ items: [AuthorizedItem]) -> [AuthorizedItem] {
+        var byPath: [String: AuthorizedItem] = [:]
+        for item in items {
+            if let existing = byPath[item.path], existing.isDirectory {
+                continue
+            }
+            byPath[item.path] = item
+        }
+        return byPath.values.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+    }
+
+    /// 供提示词注入的「本会话已授权路径」段落；无授权时返回空串。
+    private func authorizedPathsPromptBlock(_ items: [AuthorizedItem]) -> String {
+        guard !items.isEmpty else { return "" }
+        let lines = items.map { item -> String in
+            let kind = item.isDirectory ? "目录（可读写，可在其中新建文件）" : "文件"
+            return "- \(kind)：\(item.path)"
+        }.joined(separator: "\n")
+        return """
+        [本会话已授权路径，可直接读写]
+        \(lines)
+        这些绝对路径是用户在本会话中授权过的位置，必须原样使用，不要改写、不要省略目录部分；需要在其下新建或修改文件时，直接用「目录路径 + 文件名」拼出的绝对路径。
+        """
     }
 
     private func scanSkills() -> [RegisteredSkill] {
@@ -2022,15 +2217,15 @@ final class AppViewModel {
 
         // 用户附件是「任务目标路径」，与运行时权限快照分开记录，避免把技能目录误当成用户指定路径。
         userTaskAuthorizedItems = authorizedItems
-        var runtimeItems = authorizedItems
+        // 运行时授权 = 会话级持久授权 + 本轮新上传 + 技能目录。
+        // 会话级授权落盘保存，保证上传过的目录在后续轮次与子 Agent 中依然有效。
+        var runtimeItems = session.authorizedPaths + authorizedItems
         for root in skillReadableRoots {
-            for item in expandForAuthorization(root) where !runtimeItems.contains(item) {
+            for item in expandForAuthorization(root) {
                 runtimeItems.append(item)
             }
         }
-        activeAuthorizedItems = runtimeItems.sorted {
-            $0.path.localizedStandardCompare($1.path) == .orderedAscending
-        }
+        activeAuthorizedItems = AppViewModel.dedupeAuthorized(runtimeItems)
 
         // 保留会话历史以支持连续对话；Skill 目录每轮通过动态工具 schema 单独提供。
         // 用户明确引用上文时，在运行日志中标记为显式历史引用。
@@ -2057,7 +2252,8 @@ final class AppViewModel {
             safety: safety,
             workspace: safety.root,
             skills: currentTurnSkills,
-            mcpTools: mcpManager.agentTools()
+            mcpTools: mcpManager.agentTools(),
+            allowOrchestration: true
         )
         let client = LLMClient(
             baseURL: resolvedBaseURL,
@@ -2089,7 +2285,9 @@ final class AppViewModel {
 
         // 内联附件随本轮请求发出；转录里只保留展示信息（缩略图），避免会话文件被原图撑大。
         let turnAttachments = pendingAttachments
+        // 气泡回显：内联附件 + 本轮上传的路径（文件/目录），让用户确认「我确实传了」。
         let turnAttachmentsForDisplay = turnAttachments.map(\.displayOnly)
+            + pendingUploadedPaths.map(Self.pathChip)
 
         // 像聊天一样累积：不重置转录，只在末尾追加本轮提问。
         currentTurnStart = transcript.count
@@ -2100,6 +2298,7 @@ final class AppViewModel {
         taskInput = ""
         authorizedItems = []
         pendingAttachments = []
+        pendingUploadedPaths = []
         streamingItemID = nil
         stepIndex = 0
         stepTotal = maxSteps
@@ -2181,6 +2380,19 @@ final class AppViewModel {
         // 在这一层拦截，转交给 MCPManager 并走独立的审批闸门。
         if invocation.tool == .mcp {
             return await performMCPTool(invocation)
+        }
+
+        // 编排工具需要访问会话与子 Agent 运行时，同样在 plan 之前异步拦截。
+        // 仅当本轮工具集开启了编排（即 Manager）才受理，子 Agent 不会走到这里。
+        if tools.allowOrchestration {
+            switch invocation.tool {
+            case .spawnAgent:
+                return performSpawnAgent(invocation)
+            case .assignTask:
+                return await performAssignTask(invocation)
+            default:
+                break
+            }
         }
 
         while true {
@@ -2271,6 +2483,229 @@ final class AppViewModel {
             )
         } catch {
             return .failure("ERROR: MCP 调用失败（\(resolved.serverID) · \(resolved.tool)）：\(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - 子 Agent 编排
+
+    /// 创建子 Agent：写入当前会话的 agents 列表。scope 仅限当前会话。
+    private func performSpawnAgent(_ invocation: ToolInvocation) -> ToolExecutionResult {
+        let name = (invocation.arguments["name"]?.stringValue ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else {
+            return .failure("ERROR: spawn_agent 缺少 name 参数。")
+        }
+        if session.agents.contains(where: { $0.name == name }) {
+            return .ok("已存在名为「\(name)」的子 Agent，可直接用 assign_task 派发任务，无需重复创建。")
+        }
+
+        let role = (invocation.arguments["role"]?.stringValue ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let modelName = (invocation.arguments["model"]?.stringValue ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let agent = SessionAgent(name: name, role: role, model: modelName)
+        session.agents.append(agent)
+        selectedAgentID = agent.id
+        persistSession()
+        touch()
+
+        let modelNote = modelName.isEmpty ? resolvedModel : modelName
+        return .ok("""
+        OK: 已创建子 Agent「\(name)」。
+        - 职责：\(role.isEmpty ? "未指定" : role)
+        - 模型：\(modelNote)
+        现在可以用 assign_task(agent: "\(name)", task: "…") 把具体任务派发给它。
+        """)
+    }
+
+    /// 派发任务：同步运行子 Agent 到完成，把结果摘要回灌给 Manager（作为工具结果）。
+    private func performAssignTask(_ invocation: ToolInvocation) async -> ToolExecutionResult {
+        let key = (invocation.arguments["agent"]?.stringValue ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let brief = (invocation.arguments["task"]?.stringValue ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !brief.isEmpty else {
+            return .failure("ERROR: assign_task 缺少 task 参数。")
+        }
+        guard let index = session.agents.firstIndex(where: { $0.name == key || $0.id.uuidString == key }) else {
+            let names = session.agents.map(\.name).joined(separator: "、")
+            return .failure("ERROR: 未找到子 Agent「\(key)」。当前可用：\(names.isEmpty ? "（无，请先 spawn_agent）" : names)")
+        }
+        return await runSubAgent(at: index, brief: brief)
+    }
+
+    /// 用独立的 `AgentEngine` 循环把简报跑到底，返回其最终摘要。
+    /// 子 Agent 使用全新上下文，只收到任务简报；不持有编排工具，保证深度为 1。
+    private func runSubAgent(at index: Int, brief: String) async -> ToolExecutionResult {
+        guard session.agents.indices.contains(index) else {
+            return .failure("ERROR: 子 Agent 不存在。")
+        }
+        let agent = session.agents[index]
+
+        let workspace = workspacePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !workspace.isEmpty else {
+            return .failure("ERROR: 未选择工作区，无法运行子 Agent。")
+        }
+
+        session.agents[index].status = .busy
+        session.agents[index].items.append(.user(brief))
+        session.agents[index].items.append(.notice("已接收派发任务，开始执行"))
+        runPhaseTitle = "正在派发任务"
+        runPhaseDetail = "子 Agent「\(agent.name)」执行中"
+        persistSession()
+        touch()
+
+        let safety = SafetyGuard(
+            rootPath: workspace,
+            allowWrite: allowWrite,
+            autoRunEnabled: autoRunEnabled,
+            autoRunCommands: autoRunCommands,
+            extraDangerous: extraDangerousPatterns,
+            authorizedPaths: activeAuthorizedItems.map(\.path)
+        )
+        let tools = AgentTools(
+            safety: safety,
+            workspace: safety.root,
+            skills: currentTurnSkills,
+            mcpTools: mcpManager.agentTools(),
+            allowOrchestration: false
+        )
+        let modelName = agent.model.isEmpty ? resolvedModel : agent.model
+        let client = LLMClient(
+            baseURL: resolvedBaseURL,
+            apiKey: resolvedAPIKey,
+            model: modelName,
+            timeout: timeout,
+            temperature: temperature
+        )
+        let config = AgentRunConfig(
+            workspacePath: safety.root,
+            dialect: dialect,
+            maxSteps: maxSteps,
+            temperature: temperature,
+            timeout: timeout,
+            allowWrite: allowWrite,
+            requireApproval: false,
+            extraAllowedCommands: autoRunCommands,
+            extraDangerousPatterns: extraDangerousPatterns
+        )
+        let engine = AgentEngine(client: client, tools: tools, config: config)
+
+        let executor: AgentEngine.Executor = { [weak self] invocation, runID in
+            guard let self else { return .failure("会话已结束") }
+            return await self.perform(invocation, runID: runID, tools: tools)
+        }
+
+        var finalText = ""
+        var failed = false
+        do {
+            for try await event in engine.run(
+                task: brief,
+                history: [],
+                bootstrap: subAgentBootstrap(for: agent),
+                attachments: [],
+                executor: executor
+            ) {
+                applyAgentEvent(event, at: index)
+                switch event {
+                case .finished(let text): finalText = text
+                case .failed(let text): finalText = text; failed = true
+                default: break
+                }
+            }
+        } catch is CancellationError {
+            if session.agents.indices.contains(index) { session.agents[index].status = .idle }
+            return .failure(Self.agentReport(name: agent.name, token: "idle", label: "已取消", summary: "执行被取消，未产出结果。"))
+        } catch {
+            if session.agents.indices.contains(index) {
+                session.agents[index].status = .idle
+                session.agents[index].items.append(.error(error.localizedDescription))
+            }
+            persistSession()
+            return .failure(Self.agentReport(name: agent.name, token: "error", label: "出错", summary: error.localizedDescription))
+        }
+
+        // UI 只区分空闲/忙碌，跑完即回到空闲；成败通过回灌给 Manager 的结果 token 表达。
+        if session.agents.indices.contains(index) {
+            session.agents[index].status = .idle
+        }
+        let summary = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
+        persistSession()
+        touch()
+
+        // 把子 Agent 的终态与结果一起结构化回灌给 Manager（作为 assign_task 的工具结果）。
+        let report = failed
+            ? Self.agentReport(name: agent.name, token: "error", label: "出错", summary: summary)
+            : Self.agentReport(name: agent.name, token: "done", label: "已完成", summary: summary)
+        return failed ? .failure(report) : .ok(report)
+    }
+
+    /// assign_task 回灌给 Manager 的结构化报告：终态 token + 结果摘要，便于 Manager 判断下一步。
+    private static func agentReport(name: String, token: String, label: String, summary: String) -> String {
+        let body = summary.isEmpty ? "（无输出）" : summary
+        return """
+        子 Agent「\(name)」执行结束。
+        - 状态：\(token)（\(label)）
+        - 结果：\(body)
+        """
+    }
+
+    /// 子 Agent 的系统背景：角色 + 上下文隔离说明 + 会话级已授权路径。
+    private func subAgentBootstrap(for agent: SessionAgent) -> String {
+        let role = agent.role.isEmpty ? "完成分配给你的具体任务" : agent.role
+        var text = """
+        你是本会话的子 Agent「\(agent.name)」，拥有独立的上下文。
+        你的职责：\(role)
+        你只负责被派发的这一件事；完成后给出简短、可核对的结果摘要，包含：实际创建/修改的文件绝对路径、验证结论、遗留问题。
+        不要尝试创建或调度其他 Agent。
+        """
+        // 会话级已授权路径：让子 Agent 与 Manager 共享同一份权限认知，直接使用绝对路径。
+        let grants = authorizedPathsPromptBlock(session.authorizedPaths)
+        if !grants.isEmpty { text += "\n\n" + grants }
+        return text
+    }
+
+    /// 把子 Agent 的事件写进它自己的转录（不回灌 Manager 的 transcript）。
+    private func applyAgentEvent(_ event: AgentEvent, at index: Int) {
+        guard session.agents.indices.contains(index) else { return }
+        switch event {
+        case .stepStarted, .assistantDelta:
+            break
+        case .assistantMessage(let text):
+            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                session.agents[index].items.append(.assistant(text))
+            }
+        case .notice(let text):
+            session.agents[index].items.append(.notice(text))
+        case .toolStarted(let run):
+            session.agents[index].items.append(.tool(run))
+        case .toolFinished(let runID, let output, let status, let change):
+            finishAgentTool(at: index, runID: runID, output: output, status: status, change: change)
+        case .finished(let text):
+            session.agents[index].items.append(.summary(text))
+        case .failed(let text):
+            session.agents[index].items.append(.error(text))
+        }
+        touch()
+    }
+
+    private func finishAgentTool(
+        at index: Int,
+        runID: UUID,
+        output: String,
+        status: ToolRun.Status,
+        change: FileChange?
+    ) {
+        guard session.agents.indices.contains(index) else { return }
+        for itemIndex in session.agents[index].items.indices {
+            if case .tool(var run) = session.agents[index].items[itemIndex].kind, run.id == runID {
+                run.status = status
+                run.output = output
+                if let change { run.change = change }
+                session.agents[index].items[itemIndex].kind = .tool(run)
+                return
+            }
         }
     }
 
@@ -2503,6 +2938,8 @@ final class AppViewModel {
             return actionDetail(for: invocation.tool, summary: invocation.summary)
         case .mcp:
             return invocation.summary.isEmpty ? "准备调用外部 MCP 工具，请确认。" : "准备调用 MCP 工具：\(invocation.summary)"
+        case .spawnAgent, .assignTask:
+            return actionDetail(for: invocation.tool, summary: invocation.summary)
         }
     }
 
@@ -2522,6 +2959,10 @@ final class AppViewModel {
             return "正在执行验证命令"
         case .mcp:
             return "正在调用 MCP 工具"
+        case .spawnAgent:
+            return "正在创建子 Agent"
+        case .assignTask:
+            return "正在派发任务给子 Agent"
         }
     }
 
@@ -2542,6 +2983,10 @@ final class AppViewModel {
             return text.isEmpty ? "运行命令验证结果" : "执行：\(text)"
         case .mcp:
             return text.isEmpty ? "调用外部 MCP 工具" : "调用 MCP 工具：\(text)"
+        case .spawnAgent:
+            return text.isEmpty ? "创建一个专职子 Agent" : "创建子 Agent：\(text)"
+        case .assignTask:
+            return text.isEmpty ? "把任务派发给子 Agent" : "派发任务给：\(text)"
         }
     }
 
@@ -2756,7 +3201,12 @@ final class AppViewModel {
             extraDangerous: extraDangerousPatterns,
             authorizedPaths: activeAuthorizedItems.map(\.path)
         )
-        return AgentTools(safety: safety, workspace: safety.root, skills: fallback.skills)
+        return AgentTools(
+            safety: safety,
+            workspace: safety.root,
+            skills: fallback.skills,
+            allowOrchestration: fallback.allowOrchestration
+        )
     }
 
     private func authorizationPathIfNeeded(
@@ -2858,7 +3308,7 @@ final class AppViewModel {
             return invocation.arguments["path"]?.stringValue
         case .search:
             return invocation.arguments["path"]?.stringValue ?? "."
-        case .runCommand, .mcp:
+        case .runCommand, .mcp, .spawnAgent, .assignTask:
             return nil
         }
     }

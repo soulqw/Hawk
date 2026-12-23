@@ -18,7 +18,7 @@ struct LogCenterView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("回溯模型与工具的执行过程")
                     .font(.headline)
-                Text("这里会保留当前会话中的提示、工具调用、验证输出和最终结果。")
+                Text("按 Manager 与各子 Agent 分组，保留派发简报、提示、工具调用、验证输出和最终结果。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -45,12 +45,27 @@ struct LogCenterView: View {
 
     private var content: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 12) {
-                if vm.transcript.isEmpty {
+            LazyVStack(alignment: .leading, spacing: 20) {
+                if vm.transcript.isEmpty && vm.session.agents.isEmpty {
                     emptyState
                 } else {
-                    ForEach(Array(vm.transcript.enumerated()), id: \.element.id) { offset, item in
-                        LogRow(index: offset + 1, item: item)
+                    logSection(
+                        title: "Manager",
+                        symbol: "brain.head.profile",
+                        subtitle: vm.workspacePath.isEmpty
+                            ? "主会话"
+                            : (vm.workspacePath as NSString).lastPathComponent,
+                        items: vm.transcript,
+                        userLabel: "用户输入"
+                    )
+                    ForEach(vm.session.agents) { agent in
+                        logSection(
+                            title: "子 Agent「\(agent.name)」",
+                            symbol: "person.crop.square",
+                            subtitle: agent.role.isEmpty ? "（未指定职责）" : agent.role,
+                            items: agent.items,
+                            userLabel: "派发简报"
+                        )
                     }
                 }
             }
@@ -58,6 +73,42 @@ struct LogCenterView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(Color(nsColor: .textBackgroundColor))
+    }
+
+    /// 一段日志：一个 Agent 的全部记录（Manager 或某个子 Agent），内部按序号回溯。
+    @ViewBuilder
+    private func logSection(
+        title: String,
+        symbol: String,
+        subtitle: String,
+        items: [TranscriptItem],
+        userLabel: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: symbol)
+                    .foregroundStyle(.secondary)
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 0)
+            }
+
+            if items.isEmpty {
+                Text("暂无记录")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .padding(.leading, 40)
+            } else {
+                ForEach(Array(items.enumerated()), id: \.element.id) { offset, item in
+                    LogRow(index: offset + 1, item: item, userLabel: userLabel)
+                }
+            }
+        }
     }
 
     private var emptyState: some View {
@@ -74,6 +125,8 @@ struct LogCenterView: View {
 private struct LogRow: View {
     let index: Int
     let item: TranscriptItem
+    /// `.user` 条目的标题：Manager 是「用户输入」，子 Agent 里是「派发简报」。
+    var userLabel: String = "用户输入"
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
@@ -87,7 +140,7 @@ private struct LogRow: View {
                 switch item.kind {
                 case .user(let text):
                     logCard(
-                        title: "用户输入",
+                        title: userLabel,
                         symbol: "person.fill",
                         tint: .accentColor,
                         text: text,

@@ -81,17 +81,22 @@ struct AgentTools: Sendable {
     /// 本轮已就绪的 MCP 工具（带命名空间名与 inputSchema）。工具的实际执行不走这里，
     /// 而是在 `AppViewModel.perform` 的异步路径里按前缀拦截，转交给 `MCPManager`。
     let mcpTools: [MCPAgentTool]
+    /// 是否暴露编排工具（spawn_agent / assign_task）。仅 Manager 开启，子 Agent 恒为 false，
+    /// 以此保证编排深度为 1。编排工具的实际执行也在 `AppViewModel.perform` 里异步拦截。
+    let allowOrchestration: Bool
 
     init(
         safety: SafetyGuard,
         workspace: String,
         skills: [RegisteredSkill] = [],
-        mcpTools: [MCPAgentTool] = []
+        mcpTools: [MCPAgentTool] = [],
+        allowOrchestration: Bool = false
     ) {
         self.safety = safety
         self.workspace = workspace
         self.skills = skills
         self.mcpTools = mcpTools
+        self.allowOrchestration = allowOrchestration
     }
 
     var validToolNames: Set<String> {
@@ -99,6 +104,10 @@ struct AgentTools: Sendable {
         // `mcp` 只是 MCP 工具的承载项，不是模型可直接调用的名字。
         names.remove(AgentTool.mcp.rawValue)
         if skills.isEmpty { names.remove(AgentTool.skill.rawValue) }
+        if !allowOrchestration {
+            names.remove(AgentTool.spawnAgent.rawValue)
+            names.remove(AgentTool.assignTask.rawValue)
+        }
         names.formUnion(mcpTools.map(\.name))
         return names
     }
@@ -113,7 +122,9 @@ struct AgentTools: Sendable {
     }
 
     func schemas(includeSkills: Bool) -> [[String: Any]] {
-        Self.schemas(for: includeSkills ? skills : []) + mcpSchemas
+        var result = Self.schemas(for: includeSkills ? skills : [])
+        if allowOrchestration { result += Self.orchestrationSchemas }
+        return result + mcpSchemas
     }
 
     /// 把 MCP 工具的 inputSchema 原样转成发给模型的 function 定义。
@@ -209,6 +220,10 @@ struct AgentTools: Sendable {
             // MCP 工具不在这里执行：`AppViewModel.perform` 会在调用 plan 之前按前缀拦截，
             // 转交给 MCPManager。这里只是保证 switch 完整。
             return .ready(.failure("ERROR: MCP 工具需经由 MCP 通道执行。"))
+
+        case .spawnAgent, .assignTask:
+            // 编排工具同样在 `AppViewModel.perform` 里异步拦截，需要访问会话与子 Agent 运行时。
+            return .ready(.failure("ERROR: 编排工具需经由会话运行时执行。"))
         }
     }
 
@@ -657,6 +672,35 @@ struct AgentTools: Sendable {
                     ],
                 ],
                 required: ["id"]
+            ),
+        ]
+    }
+
+    /// Manager 专属的编排工具 schema：创建子 Agent、派发任务。子 Agent 不注入。
+    static var orchestrationSchemas: [[String: Any]] {
+        [
+            function(
+                name: AgentTool.spawnAgent.rawValue,
+                description: """
+                在当前会话下创建一个子 Agent。仅当任务适合拆分、且交给专职子 Agent 更高效时使用。创建后需再用 assign_task 把具体任务派发给它。子 Agent 拥有独立上下文，看不到你与用户的对话。
+                """,
+                properties: [
+                    "name": ["type": "string", "description": "简短、唯一的子 Agent 名称，例如「数据清洗」「单元测试」。后续 assign_task 用这个名字派活。"],
+                    "role": ["type": "string", "description": "职责简报：这个子 Agent 擅长什么、边界在哪。"],
+                    "model": ["type": "string", "description": "该子 Agent 使用的模型名；留空则沿用当前会话模型。"],
+                ],
+                required: ["name"]
+            ),
+            function(
+                name: AgentTool.assignTask.rawValue,
+                description: """
+                把一个任务派发给指定子 Agent 并同步等待它完成，返回值是该子 Agent 的结果摘要。简报里要写清背景、目标和验收标准，因为它看不到当前对话。
+                """,
+                properties: [
+                    "agent": ["type": "string", "description": "目标子 Agent 的名称（spawn_agent 创建时指定）。"],
+                    "task": ["type": "string", "description": "清晰、自包含的任务简报：要做什么、涉及哪些文件/约束、完成标准。"],
+                ],
+                required: ["agent", "task"]
             ),
         ]
     }

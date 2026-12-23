@@ -6,12 +6,16 @@ struct ContentView: View {
     @State private var showingSettings = false
     @State private var showingLogs = false
     @State private var showingContext = false
+    @State private var editingAgent: AgentEditTarget?
 
     var body: some View {
         NavigationSplitView {
             SidebarView(
                 vm: vm,
-                onOpenSettings: { showingSettings = true }
+                onOpenSettings: { showingSettings = true },
+                onEditAgent: { session, agent in
+                    editingAgent = AgentEditTarget(sessionID: session.id, agent: agent)
+                }
             )
                 .navigationSplitViewColumnWidth(min: 210, ideal: 250, max: 320)
         } detail: {
@@ -34,6 +38,15 @@ struct ContentView: View {
                 ContextView(vm: vm)
             }
             .frame(minWidth: 640, minHeight: 620)
+        }
+        .sheet(item: $editingAgent) { target in
+            SubAgentEditorSheet(
+                vm: vm,
+                sessionID: target.sessionID,
+                editing: target.agent,
+                onClose: { editingAgent = nil }
+            )
+            .frame(minWidth: 480, minHeight: 400)
         }
         .sheet(
             isPresented: Binding(
@@ -108,15 +121,61 @@ struct ContentView: View {
                 Divider()
                 // 用 GeometryReader 锁定 VStack 高度为窗口内容高度，否则 ScrollView
                 // 会拿到「无限高」提议、把内容高度泄漏出来把整列撑破（审批卡随之飞出窗口）。
-                TranscriptView(vm: vm)
-                    .layoutPriority(0)
+                if vm.session.agents.isEmpty {
+                    TranscriptView(vm: vm)
+                        .layoutPriority(0)
+                } else {
+                    splitStage
+                        .layoutPriority(0)
+                }
                 Divider()
-                Composer(vm: vm)
+                Composer(vm: vm, onAddAgent: {
+                    editingAgent = AgentEditTarget(sessionID: vm.session.id, agent: nil)
+                })
                     .layoutPriority(1)
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
         }
         .navigationTitle("本地模型客户端")
+    }
+
+    /// 分屏舞台：Manager 一列，每个子 Agent 一列，有几个就 1:1 竖向分割几列。
+    /// 点击任一列的标题即切换选中，选中列用顶部高亮条与浅底色标出。
+    private var splitStage: some View {
+        HStack(spacing: 0) {
+            AgentPanel(
+                vm: vm,
+                agentID: nil,
+                title: "Manager",
+                subtitle: vm.workspacePath.isEmpty
+                    ? "主会话"
+                    : (vm.workspacePath as NSString).lastPathComponent,
+                symbol: "brain.head.profile",
+                status: vm.isRunning ? .busy : .idle,
+                items: vm.transcript,
+                onEdit: nil
+            )
+
+            ForEach(vm.session.agents) { agent in
+                Divider()
+                AgentPanel(
+                    vm: vm,
+                    agentID: agent.id,
+                    title: agent.name,
+                    subtitle: agent.role.isEmpty
+                        ? (agent.model.isEmpty ? "子 Agent" : agent.model)
+                        : agent.role,
+                    symbol: "person.crop.square",
+                    status: agent.status,
+                    items: agent.items,
+                    style: .process,
+                    onEdit: {
+                        editingAgent = AgentEditTarget(sessionID: vm.session.id, agent: agent)
+                    }
+                )
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 }
 
@@ -250,6 +309,127 @@ private struct RunHeader: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .background(.bar)
+    }
+}
+
+// MARK: - 分屏 · Agent 面板
+
+/// 分屏舞台里的单列：点标题即选中该 Agent（Manager 用 nil）。
+/// 选中列用顶部高亮条 + 浅底色标出，状态用文字 + 图标实时反映。
+private struct AgentPanel: View {
+    @Bindable var vm: AppViewModel
+    /// nil 表示 Manager（主会话），否则对应 `session.agents` 里的某个子 Agent。
+    let agentID: UUID?
+    let title: String
+    let subtitle: String
+    let symbol: String
+    let status: AgentStatus
+    let items: [TranscriptItem]
+    /// 渲染风格：Manager 用 `.conversation`（黑盒），子 Agent 用 `.process`（展示执行过程）。
+    var style: TranscriptStyle = .conversation
+    /// 子 Agent 的「编辑」入口；Manager 传 nil。
+    let onEdit: (() -> Void)?
+
+    private var isSelected: Bool { vm.selectedAgentID == agentID }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Button {
+                vm.selectedAgentID = agentID
+            } label: {
+                header
+            }
+            .buttonStyle(.plain)
+            .help("点击切换到该 Agent")
+
+            Divider()
+
+            // 分屏下每列各自滚动：数据一变（含流式）就贴到底部，和主转录一致。
+            ScrollViewReader { proxy in
+                ScrollView {
+                    TranscriptListView(items: items, vm: vm, style: style)
+                }
+                .onChange(of: vm.scrollTick) { _, _ in
+                    guard let last = items.last?.id else { return }
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        proxy.scrollTo(last, anchor: .bottom)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(isSelected ? Color.accentColor.opacity(0.05) : Color.clear)
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(isSelected ? Color.accentColor : Color.clear)
+                .frame(height: 2)
+        }
+        .contextMenu {
+            if let onEdit {
+                Button("编辑子 Agent…", action: onEdit)
+            }
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 8) {
+            Image(systemName: symbol)
+                .font(.system(size: 12))
+                .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(subtitle)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            Spacer(minLength: 6)
+
+            HStack(spacing: 4) {
+                AgentStatusIndicator(status: status)
+                Text(status.label)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(statusTint)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.bar)
+        .contentShape(Rectangle())
+    }
+
+    /// 两态统一着色：空闲中性灰，忙碌黄色。
+    private var statusTint: Color {
+        status == .busy ? Color.yellow : Color.secondary
+    }
+}
+
+// MARK: - 子 Agent 状态指示器
+
+/// 子 Agent 两态的统一样式：空闲=空心圈，忙碌=黄色 loading。
+/// 侧栏行、分屏头部、上下文管理共用，保证视觉一致。
+struct AgentStatusIndicator: View {
+    let status: AgentStatus
+    var size: CGFloat = 10
+
+    var body: some View {
+        if status == .busy {
+            ProgressView()
+                .controlSize(.mini)
+                .scaleEffect(0.7)
+                .tint(.yellow)
+        } else {
+            Image(systemName: "circle")
+                .font(.system(size: size, weight: .regular))
+                .foregroundStyle(.tertiary)
+        }
     }
 }
 
@@ -526,6 +706,8 @@ private struct ModelPickerButton: View {
 
 private struct Composer: View {
     @Bindable var vm: AppViewModel
+    /// 从「+」菜单添加子 Agent 的入口，由上层打开配置面板。
+    let onAddAgent: () -> Void
     @State private var isDropTargeted = false
 
     private var canRun: Bool {
@@ -616,7 +798,7 @@ private struct Composer: View {
         }
     }
 
-    /// 「+」入口：上传文件、粘贴图片；其他能力后续再扩展。
+    /// 「+」入口：上传文件、粘贴图片、添加子 Agent。
     private var addMenu: some View {
         Menu {
             Button {
@@ -632,6 +814,12 @@ private struct Composer: View {
                 Label("Paste image", systemImage: "doc.on.clipboard")
             }
             .keyboardShortcut("v", modifiers: [.command, .shift])
+
+            Divider()
+
+            Button(action: onAddAgent) {
+                Label("Agent", systemImage: "person.badge.plus")
+            }
         } label: {
             Image(systemName: "plus")
                 .font(.system(size: 13, weight: .medium))
@@ -643,7 +831,7 @@ private struct Composer: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .disabled(vm.isRunning)
-        .help("添加图片或文件")
+        .help("添加图片、文件或子 Agent")
     }
 
     private var sendButton: some View {
@@ -856,16 +1044,31 @@ private final class PlaceholderTextView: NSTextView {
 private struct SidebarView: View {
     @Bindable var vm: AppViewModel
     let onOpenSettings: () -> Void
+    let onEditAgent: (ConversationSession, SessionAgent) -> Void
 
     var body: some View {
         List {
             Section {
                 ForEach(vm.allSessions) { item in
-                    SessionSidebarRow(
-                        vm: vm,
-                        session: item,
-                        isCurrent: item.id == vm.session.id
-                    )
+                    VStack(alignment: .leading, spacing: 2) {
+                        SessionSidebarRow(
+                            vm: vm,
+                            session: item,
+                            isCurrent: item.id == vm.session.id
+                        )
+                        // 有子 Agent 的会话，在会话行下方缩进展开层级。
+                        if !item.agents.isEmpty {
+                            ForEach(item.agents) { agent in
+                                AgentSidebarRow(
+                                    vm: vm,
+                                    session: item,
+                                    agent: agent,
+                                    isCurrentSession: item.id == vm.session.id,
+                                    onEdit: { onEditAgent(item, agent) }
+                                )
+                            }
+                        }
+                    }
                 }
             } header: {
                 HStack(spacing: 8) {
@@ -1013,6 +1216,264 @@ private struct SessionSidebarRow: View {
         formatter.dateFormat = "MM-dd HH:mm"
         return formatter
     }()
+}
+
+// MARK: - 侧边栏 · 子 Agent 行
+
+/// 会话层级下的子 Agent 行：缩进 + 折线图标表示从属，点击切换到该会话并选中这个 Agent。
+/// 状态只呈现两态：空闲=空心圈，忙碌=黄色 loading；悬停出现编辑按钮。
+private struct AgentSidebarRow: View {
+    @Bindable var vm: AppViewModel
+    let session: ConversationSession
+    let agent: SessionAgent
+    let isCurrentSession: Bool
+    let onEdit: () -> Void
+
+    @State private var hovering = false
+
+    private var isSelected: Bool { isCurrentSession && vm.selectedAgentID == agent.id }
+
+    var body: some View {
+        Button {
+            guard !vm.isRunning else { return }
+            if !isCurrentSession { vm.loadSession(session) }
+            vm.selectedAgentID = agent.id
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.turn.down.right")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.tertiary)
+
+                AgentStatusIndicator(status: agent.status, size: 9)
+                    .frame(width: 10)
+
+                Text(agent.name)
+                    .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                Spacer(minLength: 4)
+
+                Text(agent.status.label)
+                    .font(.system(size: 9))
+                    .foregroundStyle(statusTint)
+                    .lineLimit(1)
+            }
+            .padding(.leading, 22)
+            .padding(.trailing, hovering ? 28 : 12)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(vm.isRunning)
+        .onHover { hovering = $0 }
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(isSelected ? Color.accentColor.opacity(0.12) : Color.clear)
+        )
+        .overlay(alignment: .trailing) {
+            if hovering {
+                Button(action: onEdit) {
+                    Image(systemName: "pencil")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .help("编辑这个子 Agent")
+                .padding(.trailing, 8)
+            }
+        }
+        .contextMenu {
+            Button("编辑子 Agent…", action: onEdit)
+            Button("删除子 Agent") {
+                vm.deleteAgent(sessionID: session.id, agentID: agent.id)
+            }
+        }
+    }
+
+    private var statusTint: Color {
+        agent.status == .busy ? Color.yellow : Color.secondary
+    }
+}
+
+// MARK: - 子 Agent 编辑
+
+/// 编辑面板的定位对象：所属会话 + 目标子 Agent（`agent == nil` 表示新建）。
+private struct AgentEditTarget: Identifiable {
+    let sessionID: UUID
+    let agent: SessionAgent?
+
+    var id: String {
+        "\(sessionID.uuidString)#\(agent?.id.uuidString ?? "new")"
+    }
+}
+
+/// 子 Agent 的配置面板：名称、描述、模型——新建与编辑共用，对齐 subagent 的可配置面。
+private struct SubAgentEditorSheet: View {
+    @Bindable var vm: AppViewModel
+    let sessionID: UUID
+    /// 编辑既有 Agent 时传入；新建时为 nil。
+    let editing: SessionAgent?
+    let onClose: () -> Void
+
+    @State private var name: String
+    @State private var role: String
+    @State private var model: String
+    @State private var confirmingDelete = false
+
+    init(vm: AppViewModel, sessionID: UUID, editing: SessionAgent?, onClose: @escaping () -> Void) {
+        self.vm = vm
+        self.sessionID = sessionID
+        self.editing = editing
+        self.onClose = onClose
+        _name = State(initialValue: editing?.name ?? "")
+        _role = State(initialValue: editing?.role ?? "")
+        _model = State(initialValue: editing?.model ?? "")
+    }
+
+    private var isCreating: Bool { editing == nil }
+
+    private var trimmedName: String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 新建时名称必须会话内唯一。
+    private var nameConflict: Bool {
+        isCreating && vm.session.agents.contains { $0.name == trimmedName }
+    }
+
+    private var canSave: Bool {
+        !trimmedName.isEmpty && !vm.isRunning && !nameConflict
+    }
+
+    var body: some View {
+        ModalSheet(title: isCreating ? "添加子 Agent" : "编辑子 Agent", onClose: onClose) {
+            VStack(alignment: .leading, spacing: 16) {
+                field(
+                    title: "名称",
+                    hint: nameConflict
+                        ? "该会话里已有同名子 Agent，请换一个名字"
+                        : "会话内唯一，Manager 派发任务时用这个名字"
+                ) {
+                    TextField("例如 reviewer", text: $name)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                field(title: "描述", hint: "这个子 Agent 的职责，会作为它的角色背景") {
+                    TextField("例如 只读审阅代码，输出问题清单", text: $role, axis: .vertical)
+                        .lineLimit(2...4)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                field(title: "模型", hint: "留空表示沿用会话当前模型（\(vm.resolvedModel)）") {
+                    HStack(spacing: 8) {
+                        TextField("留空 = 沿用默认", text: $model)
+                            .textFieldStyle(.roundedBorder)
+
+                        Menu {
+                            Button("沿用会话默认模型") { model = "" }
+                            Divider()
+                            if vm.selectableModels.isEmpty {
+                                Button("还没有可选的模型") {}
+                                    .disabled(true)
+                            } else {
+                                ForEach(vm.selectableModels) { item in
+                                    Button {
+                                        model = item.id
+                                    } label: {
+                                        if item.id == model {
+                                            Label(displayTitle(item), systemImage: "checkmark")
+                                        } else {
+                                            Text(displayTitle(item))
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "chevron.up.chevron.down")
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .help("从会话可选的模型里选择")
+                    }
+                }
+
+                Text("自动放行等执行策略与当前会话保持一致。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Spacer(minLength: 0)
+
+                HStack(spacing: 10) {
+                    if let editing {
+                        Button("删除", role: .destructive) {
+                            confirmingDelete = true
+                        }
+                        .disabled(vm.isRunning)
+                        .confirmationDialog("删除子 Agent「\(editing.name)」？", isPresented: $confirmingDelete) {
+                            Button("删除", role: .destructive) {
+                                vm.deleteAgent(sessionID: sessionID, agentID: editing.id)
+                                onClose()
+                            }
+                            Button("取消", role: .cancel) {}
+                        } message: {
+                            Text("删除后它在本会话里的转录与上下文一并移除，无法恢复。")
+                        }
+                    }
+
+                    Spacer()
+
+                    Button("取消", action: onClose)
+                        .keyboardShortcut(.cancelAction)
+
+                    Button(isCreating ? "添加" : "保存") {
+                        if let editing {
+                            vm.updateAgent(
+                                sessionID: sessionID,
+                                agentID: editing.id,
+                                name: name,
+                                role: role,
+                                model: model
+                            )
+                        } else {
+                            vm.createAgent(sessionID: sessionID, name: name, role: role, model: model)
+                        }
+                        onClose()
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(!canSave)
+                }
+            }
+            .padding(20)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .onAppear {
+            // 与模型选择器一致：打开时若还没拉过模型列表，自动补一次，保证有可选项。
+            if vm.availableModels.isEmpty { vm.refreshModels() }
+        }
+    }
+
+    /// 模型展示名：有版本号/标签时附在名字后面（与模型选择器一致）。
+    private func displayTitle(_ item: RemoteModel) -> String {
+        item.badge.map { "\(item.title)（\($0)）" } ?? item.title
+    }
+
+    @ViewBuilder
+    private func field<Content: View>(
+        title: String,
+        hint: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.callout.weight(.medium))
+            content()
+            Text(hint)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
 }
 
 // MARK: - 人工审批（内联）

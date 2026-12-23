@@ -61,6 +61,15 @@ enum JSONValue: Equatable, Sendable {
         }
     }
 
+    var boolValue: Bool? {
+        switch self {
+        case .bool(let value): return value
+        case .number(let value): return value != 0
+        case .string(let value): return Bool(value)
+        default: return nil
+        }
+    }
+
     var objectValue: [String: JSONValue]? {
         if case .object(let value) = self { return value }
         return nil
@@ -151,6 +160,10 @@ enum AgentTool: String, CaseIterable, Sendable, Identifiable, Codable {
     /// 外部 MCP server 工具的承载项：真实工具名（`mcp__<server>__<tool>`）随
     /// `ToolInvocation.rawToolName` 一起传递。
     case mcp = "mcp"
+    /// 在当前会话下创建一个子 Agent（Manager 专属）。
+    case spawnAgent = "spawn_agent"
+    /// 把一个任务派发给指定子 Agent 并等它汇总（Manager 专属）。
+    case assignTask = "assign_task"
 
     var id: String { rawValue }
 
@@ -158,7 +171,15 @@ enum AgentTool: String, CaseIterable, Sendable, Identifiable, Codable {
     var isMutating: Bool {
         switch self {
         case .writeFile, .editFile, .runCommand, .mcp: return true
-        case .skill, .listDir, .readFile, .search: return false
+        case .skill, .listDir, .readFile, .search, .spawnAgent, .assignTask: return false
+        }
+    }
+
+    /// Manager 专属的编排工具：子 Agent 不再持有，保证编排深度为 1。
+    var isOrchestration: Bool {
+        switch self {
+        case .spawnAgent, .assignTask: return true
+        default: return false
         }
     }
 
@@ -172,6 +193,8 @@ enum AgentTool: String, CaseIterable, Sendable, Identifiable, Codable {
         case .search: return "搜索"
         case .runCommand: return "执行命令"
         case .mcp: return "MCP 工具"
+        case .spawnAgent: return "创建子 Agent"
+        case .assignTask: return "派发任务"
         }
     }
 
@@ -185,6 +208,8 @@ enum AgentTool: String, CaseIterable, Sendable, Identifiable, Codable {
         case .search: return "magnifyingglass"
         case .runCommand: return "terminal"
         case .mcp: return "puzzlepiece.extension"
+        case .spawnAgent: return "person.badge.plus"
+        case .assignTask: return "paperplane"
         }
     }
 }
@@ -214,6 +239,10 @@ struct ToolInvocation: Identifiable, Equatable, Sendable {
             return arguments["command"]?.stringValue ?? ""
         case .mcp:
             return rawToolName ?? ""
+        case .spawnAgent:
+            return arguments["name"]?.stringValue ?? ""
+        case .assignTask:
+            return arguments["agent"]?.stringValue ?? ""
         }
     }
 }
@@ -494,9 +523,82 @@ struct TranscriptItem: Identifiable, Equatable, Sendable, Codable {
     }
 }
 
+// MARK: - 子 Agent
+
+/// 子 Agent 的生命周期状态。对用户只呈现两态：空闲 / 忙碌。
+enum AgentStatus: String, Codable, Sendable {
+    case idle
+    case busy
+
+    var label: String {
+        switch self {
+        case .idle: return "空闲"
+        case .busy: return "忙碌"
+        }
+    }
+
+    /// 空闲用空心圈；忙碌交给调用方渲染成黄色 loading（这里只给静态兜底图标）。
+    var symbolName: String {
+        switch self {
+        case .idle: return "circle"
+        case .busy: return "circle.dotted"
+        }
+    }
+
+    /// 兼容旧数据：早期版本落盘过 working / blocked / done / error，统一归并为两态。
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        switch raw {
+        case AgentStatus.busy.rawValue, "working": self = .busy
+        default: self = .idle
+        }
+    }
+}
+
+/// 会话下的一个子 Agent。scope 仅限于所属会话，拥有独立上下文与转录。
+///
+/// Manager（主会话）不进这个列表，它对应 `ConversationSession` 本身（`items`）。
+/// 每个子 Agent 用独立的 `AgentEngine` 运行循环，`parentID == nil` 表示直接归 manager 管。
+struct SessionAgent: Identifiable, Equatable, Sendable, Codable {
+    var id: UUID
+    var name: String
+    /// 角色简报：创建时由 manager 指定，作为子 Agent 的系统提示背景。
+    var role: String
+    /// 该子 Agent 使用的模型；空串表示沿用会话默认模型。
+    var model: String
+    var status: AgentStatus
+    /// 该子 Agent 自己的转录（独立上下文）。
+    var items: [TranscriptItem]
+    /// 该子 Agent 的引擎上下文（运行期状态，不落盘）。
+    var messages: [ChatMessage] = []
+
+    init(
+        id: UUID = UUID(),
+        name: String,
+        role: String = "",
+        model: String = "",
+        status: AgentStatus = .idle,
+        items: [TranscriptItem] = []
+    ) {
+        self.id = id
+        self.name = name
+        self.role = role
+        self.model = model
+        self.status = status
+        self.items = items
+    }
+
+    /// `messages` 是运行期上下文，不落盘。
+    enum CodingKeys: String, CodingKey {
+        case id, name, role, model, status, items
+    }
+}
+
 // MARK: - 会话
 
 /// 一次会话：聊天记录 + 完整执行日志，整体落盘，便于回溯。
+///
+/// Manager 即会话本身（`items` 是 manager 的转录）；`agents` 保存挂在本会话下的子 Agent。
 struct ConversationSession: Identifiable, Equatable, Sendable, Codable {
     var id: UUID
     var title: String
@@ -504,6 +606,11 @@ struct ConversationSession: Identifiable, Equatable, Sendable, Codable {
     var updatedAt: Date
     var workspacePath: String
     var items: [TranscriptItem]
+    /// 本会话下的子 Agent（不含 manager）。
+    var agents: [SessionAgent]
+    /// 本会话持久化的授权路径（上传附件、手动「继续授权」授予的目录）。
+    /// 落盘保存，跨轮次、跨子 Agent 长期有效，直到用户显式移除。
+    var authorizedPaths: [AuthorizedItem]
 
     init(id: UUID = UUID(), title: String = "新会话", workspacePath: String = "") {
         self.id = id
@@ -512,6 +619,21 @@ struct ConversationSession: Identifiable, Equatable, Sendable, Codable {
         self.updatedAt = Date()
         self.workspacePath = workspacePath
         self.items = []
+        self.agents = []
+        self.authorizedPaths = []
+    }
+
+    /// 旧会话没有 `agents` / `authorizedPaths` 字段，这里按缺省处理，避免历史记录解码失败。
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        title = try container.decode(String.self, forKey: .title)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+        workspacePath = try container.decode(String.self, forKey: .workspacePath)
+        items = try container.decodeIfPresent([TranscriptItem].self, forKey: .items) ?? []
+        agents = try container.decodeIfPresent([SessionAgent].self, forKey: .agents) ?? []
+        authorizedPaths = try container.decodeIfPresent([AuthorizedItem].self, forKey: .authorizedPaths) ?? []
     }
 
     /// 会话中已完成的任务轮数（用户输入条数）。

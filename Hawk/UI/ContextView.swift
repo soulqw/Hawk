@@ -17,6 +17,7 @@ struct ContextView: View {
                 VStack(alignment: .leading, spacing: 20) {
                     bootstrapSection
                     usageSection
+                    agentContextSection
                     budgetSection
                     sessionsSection
                 }
@@ -186,6 +187,131 @@ struct ContextView: View {
         }
     }
 
+    // MARK: - Agent 上下文
+
+    /// 用层级树呈现本条会话的上下文归属：Manager 在顶层，子 Agent 缩进在下一层。
+    /// 每个节点显示自己的上下文足迹（记录数 / 字符数 / 模型）与两态状态。
+    private var agentContextSection: some View {
+        let usage = vm.contextUsage
+        let agents = vm.session.agents
+
+        return VStack(alignment: .leading, spacing: 12) {
+            sectionTitle("Agent 上下文", symbol: "person.2")
+
+            Text("每个子 Agent 都有独立上下文：它看不到主会话的对话，只收到任务简报。层级如下。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            VStack(spacing: 0) {
+                contextRow(
+                    depth: 0,
+                    symbol: "brain.head.profile",
+                    title: "Manager",
+                    subtitle: vm.workspacePath.isEmpty
+                        ? "主会话"
+                        : (vm.workspacePath as NSString).lastPathComponent,
+                    detail: "\(vm.transcript.count) 条记录 · \(usage.characters) 字符 · 带入 \(usage.activeTurns)/\(usage.totalTurns) 轮",
+                    status: vm.isRunning ? .busy : .idle,
+                    isCurrent: vm.selectedAgentID == nil
+                )
+
+                ForEach(agents) { agent in
+                    Divider().padding(.leading, 30)
+                    contextRow(
+                        depth: 1,
+                        symbol: "person.crop.square",
+                        title: agent.name,
+                        subtitle: agent.role.isEmpty ? "子 Agent（未指定职责）" : agent.role,
+                        detail: "\(agent.items.count) 条记录 · \(agentCharacterCount(agent)) 字符 · 模型 \(agent.model.isEmpty ? "沿用默认" : agent.model)",
+                        status: agent.status,
+                        isCurrent: vm.selectedAgentID == agent.id
+                    )
+                }
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(Color(nsColor: .controlBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+            )
+
+            if agents.isEmpty {
+                Text("当前会话还没有子 Agent。在会话里让 Manager 创建后，这里会按层级列出它们的上下文。")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+    }
+
+    /// 单个上下文节点：depth=0 为 Manager，depth=1 为子 Agent（缩进 + 折线）。
+    private func contextRow(
+        depth: Int,
+        symbol: String,
+        title: String,
+        subtitle: String,
+        detail: String,
+        status: AgentStatus,
+        isCurrent: Bool
+    ) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            if depth > 0 {
+                Image(systemName: "arrow.turn.down.right")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.tertiary)
+                    .frame(width: 14)
+            }
+
+            Image(systemName: symbol)
+                .font(.system(size: 12))
+                .foregroundStyle(isCurrent ? Color.accentColor : Color.secondary)
+                .frame(width: 18)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(title)
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                    if isCurrent {
+                        Text("当前")
+                            .font(.system(size: 10, weight: .semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.accentColor.opacity(0.15)))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+                Text(subtitle)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            VStack(alignment: .trailing, spacing: 3) {
+                HStack(spacing: 4) {
+                    AgentStatusIndicator(status: status, size: 9)
+                    Text(status.label)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(status == .busy ? Color.yellow : Color.secondary)
+                }
+                Text(detail)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.leading, depth > 0 ? 30 : 12)
+        .padding(.trailing, 12)
+        .padding(.vertical, 9)
+    }
+
+    private func agentCharacterCount(_ agent: SessionAgent) -> Int {
+        agent.items.reduce(0) { $0 + ($1.dialogueText?.count ?? 0) }
+    }
+
     // MARK: - 缓存池配置
 
     private var budgetSection: some View {
@@ -275,6 +401,38 @@ struct ContextView: View {
     }
 
     private func sessionRow(_ session: ConversationSession, isCurrent: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            sessionMainRow(session, isCurrent: isCurrent)
+
+            // 会话下的子 Agent 缩进成层级，一眼看清「这条会话带了哪些 Agent、各自多少上下文」。
+            ForEach(session.agents) { agent in
+                Divider().padding(.leading, 44)
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.turn.down.right")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 14)
+
+                    AgentStatusIndicator(status: agent.status, size: 9)
+
+                    Text(agent.name)
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(1)
+
+                    Spacer(minLength: 6)
+
+                    Text("\(agent.items.count) 条 · \(agentCharacterCount(agent)) 字符")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.leading, 30)
+                .padding(.trailing, 12)
+                .padding(.vertical, 6)
+            }
+        }
+    }
+
+    private func sessionMainRow(_ session: ConversationSession, isCurrent: Bool) -> some View {
         HStack(alignment: .center, spacing: 12) {
             Image(systemName: isCurrent ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.bubble.right")
                 .foregroundStyle(isCurrent ? Color.accentColor : Color.secondary)
