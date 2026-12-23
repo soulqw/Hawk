@@ -36,19 +36,6 @@ struct ContentView: View {
             .frame(minWidth: 640, minHeight: 620)
         }
         .sheet(
-            item: Binding(
-                get: { vm.pendingApproval },
-                set: { vm.pendingApproval = $0 }
-            )
-        ) { request in
-            ApprovalSheet(
-                request: request,
-                onApprove: { vm.approvePending() },
-                onDeny: { vm.denyPending() },
-                onAlwaysAllow: { vm.approvePendingAlways() }
-            )
-        }
-        .sheet(
             isPresented: Binding(
                 get: { vm.pendingConnectProvider != nil },
                 set: { if !$0 { vm.cancelConnectProvider() } }
@@ -114,15 +101,22 @@ struct ContentView: View {
     }
 
     private var mainColumn: some View {
-        VStack(spacing: 0) {
-            RunHeader(vm: vm)
-            Divider()
-            TranscriptView(vm: vm)
-            Divider()
-            Composer(vm: vm)
+        GeometryReader { geo in
+            VStack(spacing: 0) {
+                RunHeader(vm: vm)
+                    .layoutPriority(1)
+                Divider()
+                // 用 GeometryReader 锁定 VStack 高度为窗口内容高度，否则 ScrollView
+                // 会拿到「无限高」提议、把内容高度泄漏出来把整列撑破（审批卡随之飞出窗口）。
+                TranscriptView(vm: vm)
+                    .layoutPriority(0)
+                Divider()
+                Composer(vm: vm)
+                    .layoutPriority(1)
+            }
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
         }
         .navigationTitle("本地模型客户端")
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -559,6 +553,22 @@ private struct Composer: View {
     /// 单块圆角输入容器：上方多行输入，下方「+ / 模型 / 发送」工具栏。
     private var composerBox: some View {
         VStack(alignment: .leading, spacing: 10) {
+            // 需要人工确认时，不再弹阻塞式窗口，而是内嵌在输入框容器内部确认。
+            if let request = vm.pendingApproval {
+                InlineApprovalCard(
+                    request: request,
+                    onApprove: {
+                        vm.approvePending()
+                    },
+                    onDeny: {
+                        vm.denyPending()
+                    },
+                    onAlwaysAllow: {
+                        vm.approvePendingAlways()
+                    }
+                )
+            }
+
             if !vm.pendingAttachments.isEmpty || !vm.authorizedItems.isEmpty {
                 attachmentChips
             }
@@ -968,7 +978,16 @@ private struct SessionSidebarRow: View {
                         .font(.system(size: 12, weight: isCurrent ? .semibold : .regular))
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    if isCurrent {
+                    if isCurrent, vm.pendingApproval != nil {
+                        // 等待用户确认时，会话行直接挂一个 waiting 标记。
+                        Text("等待确认")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.orange.opacity(0.18)))
+                            .lineLimit(1)
+                    } else if isCurrent {
                         Text("（当前）")
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(Color.accentColor)
@@ -996,13 +1015,14 @@ private struct SessionSidebarRow: View {
     }()
 }
 
-// MARK: - 人工审批
+// MARK: - 人工审批（内联）
 
-private struct ApprovalSheet: View {
+/// 审批不再用阻塞式弹窗：直接内联在输入框上方，其余界面（会话侧栏等）照常可用。
+private struct InlineApprovalCard: View {
     let request: ApprovalRequest
     let onApprove: () -> Void
     let onDeny: () -> Void
-    /// 「总是允许」：放行并把命令加入白名单。仅命令类审批需要，其余传 nil。
+    /// 「总是允许」：放行并把命令加入自动放行清单。仅命令类审批需要，其余传 nil。
     let onAlwaysAllow: (() -> Void)?
 
     /// 只有命令被策略拦截时才提供「总是允许」。
@@ -1012,86 +1032,78 @@ private struct ApprovalSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
                 Image(systemName: request.tool.symbolName)
-                    .font(.title2)
+                    .font(.system(size: 14))
                     .foregroundStyle(.orange)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(request.title)
-                        .font(.headline)
+                        .font(.system(size: 12, weight: .semibold))
                     Text(request.tool.displayName + (request.summary.isEmpty ? "" : " · \(request.summary)"))
-                        .font(.system(size: 12, design: .monospaced))
+                        .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                        .lineLimit(1)
                         .truncationMode(.middle)
                 }
-                Spacer()
-            }
-            .padding(16)
-
-            Divider()
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    if !request.detail.isEmpty {
-                        Text(request.detail)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    switch request.intent {
-                    case .execute(.command(_, _, let displayText)):
-                        Label("将执行以下命令", systemImage: "terminal")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Text(displayText)
-                            .font(.system(size: 12, design: .monospaced))
-                            .textSelection(.enabled)
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .controlBackgroundColor)))
-
-                    case .execute(.write(_)):
-                        if let change = request.change {
-                            DiffView(change: change)
-                        }
-
-                    case .authorizePath(let path):
-                        Label("将申请访问以下路径", systemImage: "folder.badge.questionmark")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Text(path)
-                            .font(.system(size: 12, design: .monospaced))
-                            .textSelection(.enabled)
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .controlBackgroundColor)))
-                    }
-                }
-                .padding(16)
+                Spacer(minLength: 8)
             }
 
-            Divider()
-
-            HStack {
-                Text("拒绝后模型会收到拒绝结果并尝试其他方案。")
+            if !request.detail.isEmpty {
+                Text(request.detail)
                     .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            switch request.intent {
+            case .execute(.command(_, _, let displayText)):
+                inlineCode(displayText)
+
+            case .execute(.write(_)):
+                if let change = request.change {
+                    ScrollView {
+                        DiffView(change: change)
+                    }
+                    .frame(maxHeight: 180)
+                }
+
+            case .authorizePath(let path):
+                inlineCode(path)
+            }
+
+            HStack(spacing: 8) {
+                Text("拒绝后模型会收到拒绝结果并尝试其他方案。")
+                    .font(.caption2)
                     .foregroundStyle(.tertiary)
-                Spacer()
-                Button("拒绝", role: .cancel) { onDeny() }
-                    .keyboardShortcut(.escape, modifiers: [])
+                Spacer(minLength: 8)
                 if isCommandApproval, let onAlwaysAllow {
                     Button("总是允许") { onAlwaysAllow() }
-                        .help("放行并把它加入白名单，之后同类命令自动通过（可在设置里修改）")
+                        .help("放行并把它加入自动放行清单，之后同类命令自动通过（可在设置里修改）")
                 }
+                Button("拒绝", role: .cancel) { onDeny() }
+                    .keyboardShortcut(.escape, modifiers: [])
                 Button(request.confirmTitle) { onApprove() }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.return, modifiers: [])
             }
-            .padding(16)
+            .controlSize(.small)
         }
-        .frame(minWidth: 660, minHeight: 460)
-        .interactiveDismissDisabled()
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.orange.opacity(0.10)))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12).strokeBorder(Color.orange.opacity(0.35), lineWidth: 1)
+        )
+    }
+
+    /// 内联展示一段可复制的命令 / 路径。
+    private func inlineCode(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 11, design: .monospaced))
+            .textSelection(.enabled)
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
     }
 }

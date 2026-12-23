@@ -10,6 +10,10 @@ struct SettingsView: View {
     @State private var showSkills = false
     @State private var showGeneral = false
     @State private var showNotification = false
+    @State private var showAutoRun = false
+    /// 二级「自动放行」面板：命令清单是否处于编辑模式。
+    @State private var autoRunEditing = false
+    @State private var autoRunResetConfirm = false
 
     var body: some View {
         Group {
@@ -21,6 +25,8 @@ struct SettingsView: View {
                 SkillsView(vm: vm, onClose: { showSkills = false })
             } else if showNotification {
                 notificationPanel
+            } else if showAutoRun {
+                autoRunPanel
             } else if showGeneral {
                 generalPanel
             } else {
@@ -35,6 +41,7 @@ struct SettingsView: View {
         if showMCP { return "MCP" }
         if showSkills { return "Skill" }
         if showNotification { return "通知" }
+        if showAutoRun { return "自动放行" }
         if showGeneral { return "模型与运行" }
         return "设置"
     }
@@ -121,6 +128,7 @@ struct SettingsView: View {
                 modelsSection
                 runSection
                 workspaceSection
+                commandPolicySection
                 safetySection
             }
             .formStyle(.grouped)
@@ -387,6 +395,126 @@ struct SettingsView: View {
         }
     }
 
+    // MARK: - 自动放行策略
+
+    /// 主面板里的「自动放行模式」：标题右侧总开关 + 生效命令只读预览 + 进入二级菜单。
+    private var commandPolicySection: some View {
+        Section {
+            autoRunPreview
+
+            entryRow(
+                title: "编辑与规则",
+                subtitle: "编辑自动放行命令 · 常用豁免规则",
+                systemImage: "checklist"
+            ) { showAutoRun = true }
+        } header: {
+            HStack(spacing: 8) {
+                Text("自动放行模式")
+                Spacer(minLength: 8)
+                Toggle("", isOn: $vm.autoRunEnabled)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+            }
+        }
+    }
+
+    /// 生效命令的只读预览：把当前实际放行的命令拼成一段可滚动文本。
+    private var autoRunPreview: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(vm.autoRunEnabled
+                 ? "已生效的命令（\(vm.effectiveAutoRunCommands.count) 条，只读预览）"
+                 : "已关闭：所有命令都会在执行前弹框确认")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            ScrollView {
+                Text(vm.effectiveAutoRunCommands.joined(separator: "  "))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(height: 88)
+        }
+    }
+
+    /// 二级「自动放行」面板：编辑自动放行命令 + 内置常用豁免规则。
+    private var autoRunPanel: some View {
+        VStack(spacing: 0) {
+            panelHeader(title: "自动放行", systemImage: "checklist") {
+                autoRunEditing = false
+                showAutoRun = false
+            }
+            Divider()
+            Form {
+                Section {
+                    if autoRunEditing {
+                        TextEditor(text: $vm.autoRunRulesText)
+                            .font(.system(size: 11, design: .monospaced))
+                            .frame(height: 150)
+                            .padding(4)
+                            .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
+                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.primary.opacity(0.10), lineWidth: 1))
+
+                        HStack(spacing: 8) {
+                            Button("恢复默认规则") { autoRunResetConfirm = true }
+                            Spacer(minLength: 8)
+                            Button("完成") { autoRunEditing = false }
+                        }
+                        .controlSize(.small)
+                    } else {
+                        Text("当前生效 \(vm.effectiveAutoRunCommands.count) 条命令（每行一条）。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(vm.effectiveAutoRunCommands.joined(separator: "  "))
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Button("编辑") {
+                            vm.seedAutoRunRulesIfEmpty()
+                            autoRunEditing = true
+                        }
+                        .controlSize(.small)
+                    }
+                } header: {
+                    Text("自动放行命令")
+                } footer: {
+                    Text("命中清单的命令直接执行；未命中的会在执行前弹框确认。「总是允许」会把该命令加入这份清单。高敏感命令（如 rm、git push）默认不在清单里。")
+                }
+
+                Section("常用豁免规则（内置，只读）") {
+                    let library = SafetyGuard.builtinRuleLibrary
+
+                    DisclosureGroup("低敏感 · 默认自动放行（\(library.low.count) 条）") {
+                        builtinRuleList(library.low)
+                    }
+                    DisclosureGroup("高敏感 · 默认需确认（\(library.high.count) 条）") {
+                        builtinRuleList(library.high)
+                    }
+                }
+            }
+            .formStyle(.grouped)
+            .alert("恢复默认规则？", isPresented: $autoRunResetConfirm) {
+                Button("取消", role: .cancel) {}
+                Button("恢复默认", role: .destructive) { vm.resetAutoRunRules() }
+            } message: {
+                Text("将丢弃你当前的自定义清单，恢复为内置默认规则，此操作不可撤销。")
+            }
+        }
+    }
+
+    private func builtinRuleList(_ rules: [String]) -> some View {
+        Text(rules.joined(separator: "  "))
+            .font(.system(size: 10, design: .monospaced))
+            .foregroundStyle(.secondary)
+            .textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.vertical, 2)
+    }
+
     // MARK: - 安全
 
     private var safetySection: some View {
@@ -395,21 +523,6 @@ struct SettingsView: View {
             Text("关闭写入即进入只读模式；开启写入后，改文件与跑命令会直接执行。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("追加放行的命令（每行一条）")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                TextEditor(text: $vm.extraAllowedText)
-                    .font(.system(size: 11, design: .monospaced))
-                    .frame(height: 64)
-                    .padding(4)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
-                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.primary.opacity(0.10), lineWidth: 1))
-                Text("例如：gradlew、adb、./gradlew")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-            }
 
             VStack(alignment: .leading, spacing: 4) {
                 Text("追加的危险命令正则（每行一条）")
@@ -421,6 +534,9 @@ struct SettingsView: View {
                     .padding(4)
                     .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
                     .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.primary.opacity(0.10), lineWidth: 1))
+                Text("命中即直接拒绝，且不提供一次放行。")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
             }
 
             Button("恢复默认设置") { vm.resetToDefaults() }

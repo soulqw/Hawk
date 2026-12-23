@@ -120,7 +120,9 @@ struct AgentEngine: Sendable {
                     continuation.finish()
                 }
             }
-            continuation.onTermination = { _ in work.cancel() }
+            continuation.onTermination = { reason in
+                work.cancel()
+            }
         }
     }
 

@@ -249,7 +249,7 @@ struct AgentTools: Sendable {
                 )
             }
 
-            if verdict.reason.contains("危险命令规则") || verdict.reason.contains("管道、重定向") {
+            if verdict.reason.contains("硬禁止") || verdict.reason.contains("管道、重定向") {
                 return .failure("DENIED: \(verdict.reason)")
             }
 

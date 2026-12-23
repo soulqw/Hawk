@@ -19,8 +19,10 @@ struct AppSettings: Codable, Equatable, Sendable {
     var maxSteps: Int = 25
     var temperature: Double = 0.1
     var timeout: Double = 300
-    /// 每行一条，设置面板里用多行文本编辑，比数组绑定清爽。
-    var extraAllowedText: String = ""
+    /// 自动放行总开关：关闭后所有命令都需人工确认。
+    var autoRunEnabled: Bool = true
+    /// 自动放行清单（每行一条）。留空表示使用内置默认的低敏感清单；非空则以这里为准。
+    var autoRunRulesText: String = ""
     var extraDangerousText: String = ""
     var customSkillPaths: [String] = []
     /// Skill 上传目录：导入/更新的 Skill 会复制到这里。
@@ -182,7 +184,8 @@ final class AppViewModel {
     var maxSteps: Int = 25
     var temperature: Double = 0.1
     var timeout: Double = 300
-    var extraAllowedText: String = ""
+    var autoRunEnabled: Bool = true
+    var autoRunRulesText: String = ""
     var extraDangerousText: String = ""
 
     // MARK: 运行状态
@@ -205,6 +208,8 @@ final class AppViewModel {
     /// 需要先填 API Key 才能使用的云端服务（触发 Connect 弹窗）。
     var pendingConnectProvider: String? = nil
     var pendingApproval: ApprovalRequest?
+    /// 正在等待用户确认的工具条目 id：用于把中转区的对应工具行标成「等待确认」。
+    var waitingApprovalRunID: UUID?
     var authorizedItems: [AuthorizedItem] = []
     /// 待发送的多模态附件（内存态，含原始字节），随下一轮请求内联给模型。
     var pendingAttachments: [ChatAttachment] = []
@@ -352,7 +357,12 @@ final class AppViewModel {
         return ProviderPreset.preset(for: providerID).defaultModel
     }
 
-    var extraAllowedCommands: [String] { splitLines(extraAllowedText) }
+    /// 用户自定义的自动放行清单：留空表示尚未自定义（回落到内置默认）。
+    var autoRunCommands: [String] { splitLines(autoRunRulesText) }
+    /// 实际生效的自动放行清单：用户未自定义时回落到内置默认低敏感集合。
+    var effectiveAutoRunCommands: [String] {
+        autoRunCommands.isEmpty ? SafetyGuard.defaultAutoRunCommands : autoRunCommands
+    }
     var extraDangerousPatterns: [String] { splitLines(extraDangerousText) }
 
     private func splitLines(_ text: String) -> [String] {
@@ -375,7 +385,8 @@ final class AppViewModel {
             maxSteps: maxSteps,
             temperature: temperature,
             timeout: timeout,
-            extraAllowedText: extraAllowedText,
+            autoRunEnabled: autoRunEnabled,
+            autoRunRulesText: autoRunRulesText,
             extraDangerousText: extraDangerousText,
             customSkillPaths: customSkillPaths,
             skillsLibraryPath: skillsLibraryPath,
@@ -415,7 +426,8 @@ final class AppViewModel {
         maxSteps = saved.maxSteps
         temperature = saved.temperature
         timeout = saved.timeout
-        extraAllowedText = saved.extraAllowedText
+        autoRunEnabled = saved.autoRunEnabled
+        autoRunRulesText = saved.autoRunRulesText
         extraDangerousText = saved.extraDangerousText
         customSkillPaths = saved.customSkillPaths
         skillsLibraryPath = saved.skillsLibraryPath
@@ -2036,7 +2048,8 @@ final class AppViewModel {
         let safety = SafetyGuard(
             rootPath: workspace,
             allowWrite: allowWrite,
-            extraAllowed: extraAllowedCommands,
+            autoRunEnabled: autoRunEnabled,
+            autoRunCommands: autoRunCommands,
             extraDangerous: extraDangerousPatterns,
             authorizedPaths: activeAuthorizedItems.map(\.path)
         )
@@ -2061,7 +2074,7 @@ final class AppViewModel {
             timeout: timeout,
             allowWrite: allowWrite,
             requireApproval: false,
-            extraAllowedCommands: extraAllowedCommands,
+            extraAllowedCommands: autoRunCommands,
             extraDangerousPatterns: extraDangerousPatterns
         )
         let engine = AgentEngine(
@@ -2184,11 +2197,13 @@ final class AppViewModel {
                     promptedPaths: promptedPaths
                 ) {
                     promptedPaths.insert(path)
+                    beginWaitingApproval(runID: runID)
                     let granted = await requestAuthorizationIfNeeded(for: path, tool: invocation.tool)
+                    endWaitingApproval(runID: runID)
                     if granted {
                         continue
                     }
-                    return result
+                    return ToolExecutionResult(output: result.output, status: .denied, change: nil)
                 }
 
                 if let request = commandApprovalIfNeeded(
@@ -2196,15 +2211,21 @@ final class AppViewModel {
                     invocation: invocation,
                     tools: currentTools
                 ) {
+                    // 等待用户确认期间，工具行与阶段卡片都切到「等待确认」，避免看起来像还在执行。
+                    beginWaitingApproval(runID: runID)
                     let approved = await requestApproval(request)
-                    guard approved else { return result }
+                    endWaitingApproval(runID: runID)
+                    guard approved else {
+                        return ToolExecutionResult(output: result.output, status: .denied, change: nil)
+                    }
 
                     if case .execute(let action) = request.intent {
                         runPhaseTitle = actionTitle(for: invocation.tool)
                         runPhaseDetail = "已按你的选择继续执行当前命令"
-                        return await Task.detached(priority: .userInitiated) {
+                        let committed = await Task.detached(priority: .userInitiated) {
                             currentTools.commit(action)
                         }.value
+                        return committed
                     }
                     return result
                 }
@@ -2218,9 +2239,10 @@ final class AppViewModel {
                 } else {
                     runPhaseDetail = actionDetail(for: invocation.tool, summary: invocation.summary)
                 }
-                return await Task.detached(priority: .userInitiated) {
+                let committed = await Task.detached(priority: .userInitiated) {
                     currentTools.commit(action)
                 }.value
+                return committed
             }
         }
     }
@@ -2253,9 +2275,35 @@ final class AppViewModel {
     }
 
     private func requestApproval(_ request: ApprovalRequest) async -> Bool {
-        await withCheckedContinuation { continuation in
+        return await withCheckedContinuation { continuation in
             approvalContinuations[request.id] = continuation
             pendingApproval = request
+        }
+    }
+
+    /// 进入「等待用户确认」：阶段卡片改文案，并把对应的工具行标成「等待确认」。
+    private func beginWaitingApproval(runID: UUID) {
+        waitingApprovalRunID = runID
+        updateToolStatus(runID: runID, to: .waitingApproval)
+        runPhaseTitle = "等待你的确认"
+        runPhaseDetail = "当前步骤已暂停，处理完确认后会自动继续。"
+        touch()
+    }
+
+    /// 退出「等待用户确认」：恢复工具行的进行中状态，后续由引擎的正常事件收尾。
+    private func endWaitingApproval(runID: UUID) {
+        if waitingApprovalRunID == runID { waitingApprovalRunID = nil }
+        updateToolStatus(runID: runID, to: .running)
+        touch()
+    }
+
+    private func updateToolStatus(runID: UUID, to status: ToolRun.Status) {
+        for index in transcript.indices {
+            if case .tool(var run) = transcript[index].kind, run.id == runID {
+                run.status = status
+                transcript[index].kind = .tool(run)
+                return
+            }
         }
     }
 
@@ -2267,29 +2315,49 @@ final class AppViewModel {
         resolvePending(approved: false)
     }
 
-    /// 审批弹窗里的「总是允许」：放行当前命令，并把这个可执行文件加入「追加放行」白名单，
-    /// 之后同类命令自动通过。偏好会在设置面板里同步显示，也能随时改。
+    /// 审批弹窗里的「总是允许」：放行当前命令，并把这个可执行文件加入「自动放行清单」，
+    /// 之后同类命令直接通过。偏好会在设置面板里同步显示，也能随时改。
     func approvePendingAlways() {
         if let request = pendingApproval,
            case .execute(.command(let command, _, _)) = request.intent,
-           let program = SafetyGuard.shellSplit(command)?.first,
-           !program.isEmpty {
-            rememberAllowedCommand(program)
+           let argv = SafetyGuard.shellSplit(command) {
+            let effective = SafetyGuard.stripEnvAssignments(argv)
+            if var program = effective.first {
+                if program.hasPrefix("./") { program = String(program.dropFirst(2)) }
+                if !program.isEmpty { rememberAutoRunCommand(program) }
+            }
         }
         resolvePending(approved: true)
     }
 
-    /// 把命令加入白名单（设置里的「追加放行的命令」），并立即落盘。
-    private func rememberAllowedCommand(_ command: String) {
-        var lines = splitLines(extraAllowedText)
+    /// 把命令加入自动放行清单，并立即落盘。清单为空时先铺上内置默认，
+    /// 避免「只加一条就丢掉全部默认规则」。
+    private func rememberAutoRunCommand(_ command: String) {
+        var lines = splitLines(autoRunRulesText)
+        if lines.isEmpty { lines = SafetyGuard.defaultAutoRunCommands }
         guard !lines.contains(command) else { return }
         lines.append(command)
-        extraAllowedText = lines.joined(separator: "\n")
+        autoRunRulesText = lines.joined(separator: "\n")
+        saveSettings()
+    }
+
+    /// 恢复内置默认的自动放行清单（写入内置默认，覆盖用户自定义）。
+    func resetAutoRunRules() {
+        autoRunRulesText = SafetyGuard.defaultAutoRunCommands.joined(separator: "\n")
+        saveSettings()
+    }
+
+    /// 进入编辑模式前调用：若尚未写入自定义清单（空），先把内置默认写入，方便直接增删改。
+    func seedAutoRunRulesIfEmpty() {
+        guard splitLines(autoRunRulesText).isEmpty else { return }
+        autoRunRulesText = SafetyGuard.defaultAutoRunCommands.joined(separator: "\n")
         saveSettings()
     }
 
     private func resolvePending(approved: Bool) {
-        guard let request = pendingApproval else { return }
+        guard let request = pendingApproval else {
+            return
+        }
         pendingApproval = nil
         approvalContinuations.removeValue(forKey: request.id)?.resume(returning: approved)
     }
@@ -2298,6 +2366,7 @@ final class AppViewModel {
         let waiting = approvalContinuations
         approvalContinuations.removeAll()
         pendingApproval = nil
+        waitingApprovalRunID = nil
         for (_, continuation) in waiting {
             continuation.resume(returning: false)
         }
@@ -2335,9 +2404,16 @@ final class AppViewModel {
             applyNotice(text)
 
         case .toolStarted(let run):
-            transcript.append(.tool(run))
-            runPhaseTitle = actionTitle(for: run.tool)
-            runPhaseDetail = actionDetail(for: run.tool, summary: run.summary)
+            // 若这行工具已经在等确认（toolStarted 与审批请求存在竞态），直接以「等待确认」落地。
+            if waitingApprovalRunID == run.id {
+                var waiting = run
+                waiting.status = .waitingApproval
+                transcript.append(.tool(waiting))
+            } else {
+                transcript.append(.tool(run))
+                runPhaseTitle = actionTitle(for: run.tool)
+                runPhaseDetail = actionDetail(for: run.tool, summary: run.summary)
+            }
 
         case .toolFinished(let runID, let output, let status, let change):
             finishTool(runID: runID, output: output, status: status, change: change)
@@ -2675,7 +2751,8 @@ final class AppViewModel {
         let safety = SafetyGuard(
             rootPath: workspace,
             allowWrite: allowWrite,
-            extraAllowed: extraAllowedCommands,
+            autoRunEnabled: autoRunEnabled,
+            autoRunCommands: autoRunCommands,
             extraDangerous: extraDangerousPatterns,
             authorizedPaths: activeAuthorizedItems.map(\.path)
         )
@@ -2716,18 +2793,20 @@ final class AppViewModel {
         guard let rawCommand = invocation.arguments["command"]?.stringValue else { return nil }
 
         let override = tools.overrideCommandAction(from: rawCommand)
-        guard case .success(let action) = override else { return nil }
+        guard case .success(let action) = override else {
+            return nil
+        }
 
         return ApprovalRequest(
             id: UUID(),
             tool: invocation.tool,
-            title: "命令被执行策略拦截",
+            title: "命令需你确认",
             summary: rawCommand,
             detail: """
 当前命令没有自动执行，原因：
 \(result.output)
 
-「继续执行这一次」只放行本次；「总是允许」会把它加入白名单，之后同类命令自动通过（可在设置里修改）。
+「继续执行这一次」只放行本次；「总是允许」会把它加入「自动放行清单」，之后同类命令直接通过（可在设置的「自动放行模式」里修改或恢复默认）。
 """,
             confirmTitle: "继续执行这一次",
             intent: .execute(action),
@@ -2748,7 +2827,7 @@ final class AppViewModel {
             detail: """
 当前步骤需要访问这个绝对路径，但它不在当前工作区或已授权范围内。
 
-继续后会打开系统目录选择面板。你选中对应目录并授权后，客户端会自动续跑当前步骤。
+点「继续授权」会直接授予它所在目录「\(authorizationDirectory(for: normalizedPath))」的读写权限，客户端随即自动续跑当前步骤，无需再手动选择目录。
 """,
             confirmTitle: "继续授权",
             intent: .authorizePath(normalizedPath),
@@ -2784,28 +2863,23 @@ final class AppViewModel {
         }
     }
 
-    private func requestAuthorization(for path: String) -> Bool {
-        let fm = FileManager.default
+    /// 目标路径对应的授权目录：本身是目录就授权它自己，否则授权它所在目录。
+    private func authorizationDirectory(for path: String) -> String {
         var isDirectory: ObjCBool = false
-        let exists = fm.fileExists(atPath: path, isDirectory: &isDirectory)
-        let targetDirectory: String
+        let exists = FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
         if exists, isDirectory.boolValue {
-            targetDirectory = path
-        } else {
-            targetDirectory = (path as NSString).deletingLastPathComponent
+            return path
         }
+        return (path as NSString).deletingLastPathComponent
+    }
 
-        let panel = NSOpenPanel()
-        panel.prompt = "授权"
-        panel.allowsMultipleSelection = false
-        panel.canCreateDirectories = true
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.message = "请选择要授予读写权限的目标目录。授权后会自动续跑当前步骤。"
-        panel.directoryURL = URL(fileURLWithPath: targetDirectory)
+    /// 直接用目标路径所在目录授权，不再弹系统目录选择面板：
+    /// 默认就是「当前文件所在文件夹」，用户点一次「继续授权」即可续跑。
+    private func requestAuthorization(for path: String) -> Bool {
+        let targetDirectory = authorizationDirectory(for: path)
+        guard targetDirectory.hasPrefix("/"), targetDirectory != "/" else { return false }
 
-        guard panel.runModal() == .OK, let url = panel.url else { return false }
-        addRuntimeAuthorizedURLs([url])
+        addRuntimeAuthorizedURLs([URL(fileURLWithPath: targetDirectory)])
         return true
     }
 
