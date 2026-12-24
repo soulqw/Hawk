@@ -6,6 +6,12 @@ Hawk 是一个原生 macOS 编码代理。它把一句自然语言需求变成�
 
 基于 SwiftUI 构建，只面向 macOS。
 
+## 下载安装
+
+预编译版本见 [Releases 页面](https://github.com/soulqw/Hawk/releases/latest)。下载 `Hawk-1.0.0-macos-arm64.zip`，解压后将 `Hawk.app` 拖入「应用程序」。
+
+该构建为 ad-hoc 签名、未做公证。首次打开请右键 `Hawk.app` →「打开」（或执行 `xattr -dr com.apple.quarantine Hawk.app`）以绕过 Gatekeeper。
+
 ## 亮点
 
 - **多服务、OpenAI 兼容。** 只需要标准的 `/chat/completions` 与 `/models` 两个接口，凡支持 OpenAI API 的服务开箱即用。

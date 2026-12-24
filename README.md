@@ -10,6 +10,12 @@ subscription (OpenAI, DeepSeek, Groq, Moonshot/Kimi, Qwen, Zhipu/GLM, and more).
 
 Built with SwiftUI for macOS.
 
+## Download
+
+Prebuilt releases are on the [Releases page](https://github.com/soulqw/Hawk/releases/latest). Download `Hawk-1.0.0-macos-arm64.zip`, unzip it, and drag `Hawk.app` into `/Applications`.
+
+The build is ad-hoc signed and not notarized. On first launch, right-click `Hawk.app` → **Open** (or run `xattr -dr com.apple.quarantine Hawk.app`) to bypass Gatekeeper.
+
 ## Highlights
 
 - **Multi-provider, OpenAI-compatible.** Only needs the standard
