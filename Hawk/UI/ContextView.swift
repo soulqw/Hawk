@@ -17,6 +17,7 @@ struct ContextView: View {
                 VStack(alignment: .leading, spacing: 20) {
                     bootstrapSection
                     usageSection
+                    breakdownSection
                     agentContextSection
                     budgetSection
                     sessionsSection
@@ -116,6 +117,10 @@ struct ContextView: View {
 
                 Divider()
 
+                RulesSection(vm: vm)
+
+                Divider()
+
                 HStack(spacing: 8) {
                     Label("技能", systemImage: "sparkles.rectangle.stack")
                         .font(.callout.weight(.medium))
@@ -142,6 +147,72 @@ struct ContextView: View {
                 RoundedRectangle(cornerRadius: 10)
                     .fill(Color(nsColor: .controlBackgroundColor))
             )
+        }
+    }
+
+    // MARK: - 上下文预算分配
+
+    /// 展示本轮真正拼给模型的上下文构成（规则 / 记忆 / 技能 / 摘要 / 历史 / 系统）。
+    private var breakdownSection: some View {
+        let breakdown = vm.contextBreakdown
+
+        return VStack(alignment: .leading, spacing: 12) {
+            sectionTitle("上下文预算分配", symbol: "chart.bar.doc.horizontal")
+
+            Text("本轮实际拼给模型的上下文构成；规则与记忆常驻，历史超出窗口后会被折叠为滚动摘要。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            HStack(spacing: 8) {
+                Text("合计")
+                    .font(.callout)
+                Spacer()
+                Text("\(breakdown.total) 字符 · ≈ \(breakdown.estimatedTokens) token")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+
+            VStack(spacing: 8) {
+                ForEach(Array(breakdown.parts.enumerated()), id: \.offset) { _, part in
+                    breakdownRow(label: part.label, value: part.value, total: breakdown.total)
+                }
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(Color(nsColor: .controlBackgroundColor))
+            )
+        }
+    }
+
+    private func breakdownRow(label: String, value: Int, total: Int) -> some View {
+        let ratio = total > 0 ? Double(value) / Double(total) : 0
+
+        return HStack(spacing: 10) {
+            Text(label)
+                .font(.system(size: 11))
+                .frame(width: 60, alignment: .leading)
+
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.secondary.opacity(0.12))
+                    Capsule()
+                        .fill(Color.accentColor.opacity(0.7))
+                        .frame(width: value == 0 ? 0 : max(2, geo.size.width * ratio))
+                }
+            }
+            .frame(height: 8)
+
+            Text("\(value)")
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .frame(width: 56, alignment: .trailing)
+
+            Text("\(Int((ratio * 100).rounded()))%")
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(.tertiary)
+                .frame(width: 36, alignment: .trailing)
         }
     }
 

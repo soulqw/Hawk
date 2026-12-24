@@ -2,7 +2,8 @@ import SwiftUI
 
 struct SkillsView: View {
     @Bindable var vm: AppViewModel
-    let onClose: () -> Void
+    /// 独立弹出时的返回回调；内嵌进设置左分类栏时为 nil。
+    var onClose: (() -> Void)? = nil
     @State private var selection: RegisteredSkill.ID?
 
     private var selectedSkill: RegisteredSkill? {
@@ -31,12 +32,14 @@ struct SkillsView: View {
     /// 顶部条：左侧返回按钮，右侧「定位 Skill 目录」与刷新。
     private var headerBar: some View {
         HStack(spacing: 8) {
-            Button(action: onClose) {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 12, weight: .semibold))
+            if let onClose {
+                Button(action: onClose) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .buttonStyle(.plain)
+                .help("返回设置")
             }
-            .buttonStyle(.plain)
-            .help("返回设置")
 
             Image(systemName: "sparkles.rectangle.stack")
                 .font(.system(size: 12))

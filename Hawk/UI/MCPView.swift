@@ -6,7 +6,8 @@ import SwiftUI
 /// server 列表（状态 badge / 开关 / 工具清单）+ 手动粘贴 JSON 配置添加。
 struct MCPView: View {
     @Bindable var vm: AppViewModel
-    let onClose: () -> Void
+    /// 独立弹出时的返回回调；内嵌进设置左分类栏时为 nil。
+    var onClose: (() -> Void)? = nil
 
     @State private var transport: MCPTransport = .local
     @State private var expanded: Set<String> = []
@@ -55,12 +56,14 @@ struct MCPView: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            Button(action: onClose) {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 12, weight: .semibold))
+            if let onClose {
+                Button(action: onClose) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .buttonStyle(.plain)
+                .help("返回设置")
             }
-            .buttonStyle(.plain)
-            .help("返回设置")
 
             VStack(alignment: .leading, spacing: 2) {
                 Text("MCP")

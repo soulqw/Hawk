@@ -9,7 +9,8 @@ import UniformTypeIdentifiers
 /// 让三层配置的合并结果直接可见。
 struct HooksView: View {
     @Bindable var vm: AppViewModel
-    let onClose: () -> Void
+    /// 独立弹出时的返回回调；内嵌进设置左分类栏时为 nil。
+    var onClose: (() -> Void)? = nil
 
     @State private var scope: HookScope = .global
     @State private var isEditing = false
@@ -64,12 +65,14 @@ struct HooksView: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            Button(action: { if isEditing { cancelEditing() } else { onClose() } }) {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 12, weight: .semibold))
+            if let onClose {
+                Button(action: { if isEditing { cancelEditing() } else { onClose() } }) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .buttonStyle(.plain)
+                .help("返回设置")
             }
-            .buttonStyle(.plain)
-            .help("返回设置")
 
             VStack(alignment: .leading, spacing: 2) {
                 Text("Hooks")

@@ -25,7 +25,7 @@ struct ContentView: View {
             ModalSheet(title: "设置", onClose: { showingSettings = false }) {
                 SettingsView(vm: vm)
             }
-            .frame(minWidth: 720, minHeight: 620)
+            .frame(width: 920, height: 660)
         }
         .sheet(isPresented: $showingLogs) {
             ModalSheet(title: "运行日志", onClose: { showingLogs = false }) {
@@ -860,7 +860,7 @@ private struct Composer: View {
 
     private func submit() {
         guard canRun else { return }
-        vm.start()
+        Task { await vm.start() }
     }
 
     private var attachmentChips: some View {

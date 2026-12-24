@@ -5,85 +5,92 @@ import UserNotifications
 /// 右侧检视器：所有可调参数集中在这里。
 struct SettingsView: View {
     @Bindable var vm: AppViewModel
-    @State private var showHooks = false
-    @State private var showMCP = false
-    @State private var showSkills = false
-    @State private var showGeneral = false
-    @State private var showNotification = false
-    @State private var showAutoRun = false
+    /// 左侧分类栏当前选中项。
+    @State private var category: SettingsCategory? = .notification
     /// 二级「自动放行」面板：命令清单是否处于编辑模式。
     @State private var autoRunEditing = false
     @State private var autoRunResetConfirm = false
 
     var body: some View {
-        Group {
-            if showHooks {
-                HooksView(vm: vm, onClose: { showHooks = false })
-            } else if showMCP {
-                MCPView(vm: vm, onClose: { showMCP = false })
-            } else if showSkills {
-                SkillsView(vm: vm, onClose: { showSkills = false })
-            } else if showNotification {
-                notificationPanel
-            } else if showAutoRun {
-                autoRunPanel
-            } else if showGeneral {
-                generalPanel
-            } else {
-                rootForm
+        NavigationSplitView {
+            List(selection: $category) {
+                Section {
+                    sidebarRow(.notification)
+                    sidebarRow(.general)
+                }
+                Section("上下文") {
+                    sidebarRow(.rules)
+                    sidebarRow(.skills)
+                }
+                Section("扩展") {
+                    sidebarRow(.autoRun)
+                    sidebarRow(.hooks)
+                    sidebarRow(.mcp)
+                }
             }
+            .navigationSplitViewColumnWidth(min: 190, ideal: 215, max: 260)
+        } detail: {
+            detailContent
         }
-        .navigationTitle(navigationTitle)
     }
 
-    private var navigationTitle: String {
-        if showHooks { return "Hooks" }
-        if showMCP { return "MCP" }
-        if showSkills { return "Skill" }
-        if showNotification { return "通知" }
-        if showAutoRun { return "自动放行" }
-        if showGeneral { return "模型与运行" }
-        return "设置"
+    // MARK: - 右侧内容
+
+    @ViewBuilder
+    private var detailContent: some View {
+        switch category {
+        case .general:
+            titledPanel("模型与运行") {
+                Form {
+                    serviceSection
+                    modelsSection
+                    runSection
+                    workspaceSection
+                    commandPolicySection
+                    safetySection
+                }
+                .formStyle(.grouped)
+            }
+        case .notification:
+            titledPanel("通知") { NotificationSettingsPanel(vm: vm) }
+        case .rules:
+            RulesView(vm: vm)
+        case .skills:
+            SkillsView(vm: vm)
+        case .hooks:
+            HooksView(vm: vm)
+        case .mcp:
+            MCPView(vm: vm)
+        case .autoRun:
+            autoRunPanel
+        case nil:
+            ContentUnavailableView(
+                "选择一个分类",
+                systemImage: "gearshape",
+                description: Text("从左侧选择要配置的内容。")
+            )
+        }
     }
 
-    // MARK: - 设置首层（二级入口）
+    private func sidebarRow(_ item: SettingsCategory) -> some View {
+        Label(item.title, systemImage: item.systemImage)
+            .tag(item)
+    }
 
-    /// 设置首层：只列入口，点进去才是具体配置。
-    private var rootForm: some View {
-        Form {
-            Section {
-                entryRow(
-                    title: "通知",
-                    subtitle: "查看系统通知权限，并控制是否发送通知",
-                    systemImage: "bell.badge"
-                ) { showNotification = true }
-
-                entryRow(
-                    title: "模型与运行",
-                    subtitle: "推理服务、我的模型、运行参数、工作区与安全",
-                    systemImage: "slider.horizontal.3"
-                ) { showGeneral = true }
-
-                entryRow(
-                    title: "Skill",
-                    subtitle: "查看已加载的 Skill 及其目录",
-                    systemImage: "sparkles.rectangle.stack"
-                ) { showSkills = true }
-
-                entryRow(
-                    title: "Hooks",
-                    subtitle: "在任务完成 / 失败等节点自动执行命令",
-                    systemImage: "bolt.circle"
-                ) { showHooks = true }
-
-                entryRow(
-                    title: "MCP",
-                    subtitle: "接入本地 MCP server，把外部工具提供给模型",
-                    systemImage: "puzzlepiece.extension"
-                ) { showMCP = true }
-            }
+    /// 右侧面板统一外壳：大标题 + 内容。
+    private func titledPanel<Content: View>(
+        _ title: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(title)
+                .font(.system(size: 20, weight: .bold))
+                .padding(.horizontal, 22)
+                .padding(.top, 20)
+                .padding(.bottom, 6)
+            content()
         }
-        .formStyle(.grouped)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     /// 一行入口：图标 + 标题 + 说明 + 右侧箭头。
@@ -115,57 +122,6 @@ struct SettingsView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-    }
-
-    // MARK: - 三级：模型与运行
-
-    private var generalPanel: some View {
-        VStack(spacing: 0) {
-            panelHeader(title: "模型与运行", systemImage: "slider.horizontal.3") { showGeneral = false }
-            Divider()
-            Form {
-                serviceSection
-                modelsSection
-                runSection
-                workspaceSection
-                commandPolicySection
-                safetySection
-            }
-            .formStyle(.grouped)
-        }
-    }
-
-    /// 三级面板顶栏：返回设置 + 标题。
-    private func panelHeader(title: String, systemImage: String, onBack: @escaping () -> Void) -> some View {
-        HStack(spacing: 8) {
-            Button(action: onBack) {
-                Image(systemName: "chevron.left")
-                    .font(.system(size: 12, weight: .semibold))
-            }
-            .buttonStyle(.plain)
-            .help("返回设置")
-
-            Image(systemName: systemImage)
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-            Text(title)
-                .font(.system(size: 13, weight: .semibold))
-
-            Spacer(minLength: 8)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(.bar)
-    }
-
-    // MARK: - 三级：通知
-
-    private var notificationPanel: some View {
-        VStack(spacing: 0) {
-            panelHeader(title: "通知", systemImage: "bell.badge") { showNotification = false }
-            Divider()
-            NotificationSettingsPanel(vm: vm)
-        }
     }
 
     // MARK: - 推理服务
@@ -406,7 +362,7 @@ struct SettingsView: View {
                 title: "编辑与规则",
                 subtitle: "编辑自动放行命令 · 常用豁免规则",
                 systemImage: "checklist"
-            ) { showAutoRun = true }
+            ) { category = .autoRun }
         } header: {
             HStack(spacing: 8) {
                 Text("自动放行模式")
@@ -441,12 +397,7 @@ struct SettingsView: View {
 
     /// 二级「自动放行」面板：编辑自动放行命令 + 内置常用豁免规则。
     private var autoRunPanel: some View {
-        VStack(spacing: 0) {
-            panelHeader(title: "自动放行", systemImage: "checklist") {
-                autoRunEditing = false
-                showAutoRun = false
-            }
-            Divider()
+        titledPanel("自动放行") {
             Form {
                 Section {
                     if autoRunEditing {
@@ -540,6 +491,45 @@ struct SettingsView: View {
             }
 
             Button("恢复默认设置") { vm.resetToDefaults() }
+        }
+    }
+}
+
+// MARK: - 设置分类
+
+/// 设置左侧分类栏的条目。
+private enum SettingsCategory: String, CaseIterable, Identifiable {
+    case general
+    case notification
+    case rules
+    case skills
+    case autoRun
+    case hooks
+    case mcp
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .general: return "模型与运行"
+        case .notification: return "通知"
+        case .rules: return "规则"
+        case .skills: return "Skill"
+        case .autoRun: return "自动放行"
+        case .hooks: return "Hooks"
+        case .mcp: return "MCP"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .general: return "slider.horizontal.3"
+        case .notification: return "bell.badge"
+        case .rules: return "checklist"
+        case .skills: return "sparkles.rectangle.stack"
+        case .autoRun: return "checkmark.shield"
+        case .hooks: return "bolt.circle"
+        case .mcp: return "puzzlepiece.extension"
         }
     }
 }

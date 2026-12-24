@@ -33,6 +33,8 @@ struct AppSettings: Codable, Equatable, Sendable {
     var contextCharBudget: Int = 16000
     /// 超预算时是否自动裁剪更早的历史。
     var autoTrimContext: Bool = true
+    /// 被用户停用的规则文件路径（全局 / 项目）。停用的规则不参与装载。
+    var disabledRulePaths: [String] = []
     /// 生命周期 Hook 是否在沙箱中执行（禁止文件写入）。
     var hooksRunInSandbox: Bool = false
     /// 是否允许 Hawk 发送系统通知（用户手动总开关，独立于系统授权）。
@@ -126,6 +128,39 @@ struct MemoryFile: Identifiable, Equatable, Sendable {
     var name: String { (path as NSString).lastPathComponent }
 }
 
+// MARK: - 规则
+
+/// 一个可装载的规则文件（全局或项目内）。
+///
+/// 规则是「硬性约束」：每轮任务都会常驻注入，优先级高于记忆与技能，除非用户当前指令明确推翻。
+struct RuleFile: Identifiable, Equatable, Sendable {
+    /// 展示用标题（全局规则，或项目规则文件名）。
+    let title: String
+    /// 作用域：全局，或项目名。
+    let scope: String
+    let path: String
+
+    var id: String { path }
+    var name: String { (path as NSString).lastPathComponent }
+
+    var isGlobal: Bool { scope == "全局" }
+}
+
+/// 规则的作用域。
+enum RuleScope: String, CaseIterable, Sendable, Identifiable {
+    case global
+    case project
+
+    var id: String { rawValue }
+    var label: String { self == .global ? "全局规则" : "项目规则" }
+}
+
+/// 一条规则的元数据：描述 + 去掉 frontmatter 后的正文。
+struct RuleMeta: Equatable, Sendable {
+    var description: String = ""
+    var body: String = ""
+}
+
 // MARK: - 上下文用量
 
 /// 上下文缓存池的实时用量，供「上下文管理」面板展示。
@@ -146,6 +181,36 @@ struct ContextUsage: Equatable, Sendable {
     var usageRatio: Double {
         guard charBudget > 0 else { return 0 }
         return min(1, Double(characters) / Double(charBudget))
+    }
+}
+
+// MARK: - 上下文预算分配
+
+/// 每轮实际拼给模型的各构件字符占用（供「上下文预算分配」展示）。
+///
+/// 与 `ContextUsage`（只看历史缓存池）不同，这里覆盖整条上下文：规则 / 记忆 / 技能索引 /
+/// 历史摘要 / 历史对话 / 系统提示，用来观察预算被谁吃掉。
+struct ContextBreakdown: Equatable, Sendable {
+    var rules = 0
+    var memory = 0
+    var skills = 0
+    var summary = 0
+    var history = 0
+    var system = 0
+
+    var total: Int { rules + memory + skills + summary + history + system }
+    var estimatedTokens: Int { total / 3 }
+
+    /// 有序分段，便于界面按固定顺序渲染。
+    var parts: [(label: String, value: Int)] {
+        [
+            ("规则", rules),
+            ("记忆", memory),
+            ("技能索引", skills),
+            ("历史摘要", summary),
+            ("历史对话", history),
+            ("系统提示", system),
+        ]
     }
 }
 
@@ -222,6 +287,8 @@ final class AppViewModel {
     var contextTurnLimit: Int = 6
     var contextCharBudget: Int = 16000
     var autoTrimContext: Bool = true
+    /// 被用户停用的规则文件路径；停用的不参与装载，但保留在面板里。
+    var disabledRulePaths: [String] = []
     var hooksRunInSandbox: Bool = false
     /// 是否允许 Hawk 发送系统通知（用户手动总开关）。
     var notificationsEnabled: Bool = true
@@ -421,6 +488,7 @@ final class AppViewModel {
             contextTurnLimit: contextTurnLimit,
             contextCharBudget: contextCharBudget,
             autoTrimContext: autoTrimContext,
+            disabledRulePaths: disabledRulePaths,
             hooksRunInSandbox: hooksRunInSandbox,
             notificationsEnabled: notificationsEnabled
         )
@@ -462,6 +530,7 @@ final class AppViewModel {
         contextTurnLimit = saved.contextTurnLimit
         contextCharBudget = saved.contextCharBudget
         autoTrimContext = saved.autoTrimContext
+        disabledRulePaths = saved.disabledRulePaths
         hooksRunInSandbox = saved.hooksRunInSandbox
         notificationsEnabled = saved.notificationsEnabled
         // 手动总开关同步给通知器：关闭后 Hawk 自身不再发通知。
@@ -675,6 +744,10 @@ final class AppViewModel {
     /// 按「轮数上限 + 字符预算」裁剪后的上下文缓存池。
     var contextHistory: [ChatMessage] {
         var pairs = completedTurns()
+        // 已被摘要折叠的更早轮次不再重复带入（它们已被压缩进 historySummary）。
+        if session.summarizedTurnCount > 0 {
+            pairs = Array(pairs.dropFirst(min(session.summarizedTurnCount, pairs.count)))
+        }
         if contextTurnLimit > 0, pairs.count > contextTurnLimit {
             pairs = Array(pairs.suffix(contextTurnLimit))
         }
@@ -716,12 +789,110 @@ final class AppViewModel {
         messages.reduce(0) { $0 + $1.content.count }
     }
 
+    /// 每轮拼给模型的各构件字符占用，供「上下文预算分配」展示。
+    var contextBreakdown: ContextBreakdown {
+        var breakdown = ContextBreakdown()
+        breakdown.rules = loadRulesBlock().count
+        breakdown.memory = loadMemoryBlock().count
+        breakdown.skills = injectedSkills.reduce(0) {
+            $0 + $1.id.count + $1.name.count + $1.summary.count
+        }
+        breakdown.summary = session.historySummary.count
+        breakdown.history = Self.characterCount(of: contextHistory)
+        breakdown.system = AgentEngine.systemPrompt.count
+        return breakdown
+    }
+
+    // MARK: - 上下文压缩（摘要）
+
+    /// 摘要压缩保留的最近轮数（与轮数上限一致，未设上限时取 6）。
+    private var compactionWindowCount: Int {
+        contextTurnLimit > 0 ? contextTurnLimit : 6
+    }
+
+    /// 任务开始前做一次摘要压缩：把「超出最近窗口、且尚未折叠」的更早历史交给模型压成滚动摘要。
+    ///
+    /// 只更新 `session.historySummary` / `summarizedTurnCount`，不改动原始 transcript，
+    /// 因此历史记录仍可完整回溯。
+    @discardableResult
+    private func compactHistoryIfNeeded(client: LLMClient) async -> Bool {
+        let pairs = completedTurns()
+        let keepFrom = max(0, pairs.count - compactionWindowCount)
+        guard keepFrom > session.summarizedTurnCount else { return false }
+
+        let newlyFolded = Array(pairs[session.summarizedTurnCount..<keepFrom])
+        guard !newlyFolded.isEmpty else { return false }
+
+        let previousSummary = session.historySummary
+        let transcriptText = newlyFolded
+            .map { "用户：\($0.user)\n助手：\($0.assistant)" }
+            .joined(separator: "\n\n")
+        let prompt = """
+        已有摘要（可能为空）：
+        \(previousSummary.isEmpty ? "（无）" : previousSummary)
+
+        新增历史对话：
+        \(transcriptText)
+        """
+
+        let summary = await Task.detached(priority: .userInitiated) {
+            await Self.runSummary(client: client, prompt: prompt)
+        }.value
+        guard !summary.isEmpty else { return false }
+
+        session.historySummary = summary
+        session.summarizedTurnCount = keepFrom
+        persistSession()
+        transcript.append(.notice("上下文压缩：已把较早的 \(newlyFolded.count) 轮对话折叠为滚动摘要"))
+        touch()
+        return true
+    }
+
+    private nonisolated static let compactionSystemPrompt = """
+    你是上下文压缩器。把「已有摘要」与「新增历史对话」合并成一段更新后的滚动摘要，供后续多轮对话继续参考。
+    要求：
+    - 保留任务目标、已做出的决策与结论、涉及的文件路径与关键代码事实、未完成事项与待办。
+    - 丢弃寒暄、重复与冗余细节。
+    - 不要编造未出现的信息；不确定的内容不要写。
+    - 只输出摘要正文，不要加标题、不要解释你的做法。
+    """
+
+    /// 在独立任务里跑一次摘要生成，避免阻塞主线程。
+    private nonisolated static func runSummary(client: LLMClient, prompt: String) async -> String {
+        var text = ""
+        do {
+            for try await delta in client.streamChat(
+                messages: [.system(compactionSystemPrompt), .user(prompt)],
+                tools: nil,
+                toolChoice: .automatic
+            ) {
+                if case .text(let chunk) = delta { text += chunk }
+            }
+        } catch {
+            return ""
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 组装本轮真正发给模型的历史与启动装载块；必要时先做摘要压缩。
+    private func prepareContextForTurn(client: LLMClient) async -> (history: [ChatMessage], bootstrap: String) {
+        if autoTrimContext {
+            await compactHistoryIfNeeded(client: client)
+        }
+        let history = contextHistory
+        currentTurnHistoryRoundCount = history.filter { $0.role == "user" }.count
+        let bootstrap = buildBootstrap()
+        return (history, bootstrap)
+    }
+
     /// 清空当前会话的缓存池（聊天记录与执行日志一并清掉）。
     func clearContext() {
         guard !isRunning else { return }
         transcript = []
         session.items = []
         session.agents = []
+        session.historySummary = ""
+        session.summarizedTurnCount = 0
         session.title = "新会话"
         selectedAgentID = nil
         streamingItemID = nil
@@ -986,6 +1157,17 @@ final class AppViewModel {
     private func buildBootstrap() -> String {
         var blocks: [String] = []
 
+        // 规则优先级最高，放在最前：硬性约束，除非用户当前指令明确推翻。
+        let rules = loadRulesBlock()
+        if !rules.isEmpty {
+            blocks.append("""
+            [规则]
+            以下是必须遵守的硬性约束，优先级高于记忆与技能；除非用户当前指令明确推翻。
+
+            \(rules)
+            """)
+        }
+
         // 已有子 Agent 清单：每轮都注入，让 Manager 无需靠记忆就知道谁在待命、该把新活派给谁。
         if !session.agents.isEmpty {
             let lines = session.agents.map { agent -> String in
@@ -1014,13 +1196,24 @@ final class AppViewModel {
             """)
         }
 
+        // 历史摘要：被压缩折叠的更早对话，保留关键事实与决策，避免裁剪后丢失上下文。
+        let summary = session.historySummary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !summary.isEmpty {
+            blocks.append("""
+            [历史摘要]
+            以下是本会话较早对话经压缩后的滚动摘要，用于在裁剪历史后仍保留关键事实与决策。
+
+            \(summary)
+            """)
+        }
+
         return blocks.joined(separator: "\n\n")
     }
 
     /// 启动装载概览，供顶栏状态与上下文面板展示。
     var bootstrapSummary: String {
         let turns = currentTurnHistoryRoundCount ?? contextHistory.filter { $0.role == "user" }.count
-        return "记忆 \(loadedMemoryFiles.count) 项 · 技能 \(injectedSkills.count) 个 · 上下文 \(turns) 轮"
+        return "规则 \(loadedRuleFiles.count) 项 · 记忆 \(loadedMemoryFiles.count) 项 · 技能 \(injectedSkills.count) 个 · 上下文 \(turns) 轮"
     }
 
     /// 限制每轮向模型公开的 Skill 数量，避免工具 schema 过大。
@@ -1044,6 +1237,16 @@ final class AppViewModel {
         var lines = ["会话启动装载：\(bootstrapSummary)"]
         lines.append("Skill 加载方式：模型先独立选择 ID，客户端校验并加载正文；不通过 read_file 加载")
         lines.append("历史上下文策略：\(currentTurnHistoryPolicy)")
+
+        let rules = loadedRuleFiles
+        if rules.isEmpty {
+            lines.append("规则：无")
+        } else {
+            lines.append("规则（硬性约束，优先级最高）：")
+            for rule in rules {
+                lines.append("· [\(rule.scope)] \(rule.title)：\(rule.path)")
+            }
+        }
 
         let memories = loadedMemoryFiles
         if memories.isEmpty {
@@ -1103,6 +1306,277 @@ final class AppViewModel {
 
     /// 在 Finder 中定位某个记忆文件。
     func revealMemory(_ file: MemoryFile) {
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: file.path)])
+    }
+
+    // MARK: - 规则（Rules）
+
+    /// 规则列表刷新令牌：文件系统变化不触发 Observation，增删后手动 +1 让界面重算候选。
+    var rulesRevision = 0
+
+    /// 全局规则文件：跨项目通用的硬性约束。
+    var globalRulesPath: String {
+        (AppViewModel.applicationSupportRoot as NSString).appendingPathComponent("Hawk/Rules.md")
+    }
+
+    /// 项目规则目录：{项目}/.hawk/rules。未选择工作区时为空。
+    var projectRulesDir: String {
+        let workspace = workspacePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !workspace.isEmpty else { return "" }
+        return (workspace as NSString).appendingPathComponent(".hawk/rules")
+    }
+
+    /// 项目名（工作区末级目录名）；未选择工作区时为空。
+    var projectName: String {
+        let workspace = workspacePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        return workspace.isEmpty ? "" : (workspace as NSString).lastPathComponent
+    }
+
+    /// 全局规则占位（文件可能尚未创建）。
+    var globalRuleFile: RuleFile {
+        RuleFile(title: "全局规则", scope: "全局", path: globalRulesPath)
+    }
+
+    /// 项目规则文件：一个项目可放多份，按文件名排序。
+    var projectRuleFiles: [RuleFile] {
+        let dir = projectRulesDir
+        guard !dir.isEmpty else { return [] }
+        let name = projectName
+        let mdFiles = (try? FileManager.default.contentsOfDirectory(atPath: dir))?
+            .filter { $0.lowercased().hasSuffix(".md") }
+            .sorted() ?? []
+        return mdFiles.map { file in
+            RuleFile(
+                title: (file as NSString).deletingPathExtension,
+                scope: name,
+                path: (dir as NSString).appendingPathComponent(file)
+            )
+        }
+    }
+
+    /// 规则候选位置：全局 `Rules.md` + 项目内 `.hawk/rules/*.md`。
+    ///
+    /// 与记忆（一个项目一份）不同，规则允许一个项目放多份文件，方便按主题拆分。
+    var ruleCandidates: [RuleFile] {
+        _ = rulesRevision
+        return [globalRuleFile] + projectRuleFiles
+    }
+
+    /// 实际生效的规则文件：文件存在且未被停用。
+    var loadedRuleFiles: [RuleFile] {
+        _ = rulesRevision
+        return ruleCandidates.filter {
+            !disabledRulePaths.contains($0.path) && FileManager.default.fileExists(atPath: $0.path)
+        }
+    }
+
+    /// 单个规则文件的字符上限，避免一份超大规则挤爆上下文。
+    private static let ruleFileCharLimit = 4000
+
+    // MARK: 解析 / 组装
+
+    /// 解析规则文件：可选 YAML frontmatter 只取 `description`，其余为正文。
+    static func parseRule(_ text: String) -> RuleMeta {
+        var meta = RuleMeta()
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+        var body = normalized
+
+        if normalized.hasPrefix("---\n") {
+            let after = normalized.dropFirst(4)
+            if let end = after.range(of: "\n---") {
+                let front = after[..<end.lowerBound]
+                body = String(after[end.upperBound...])
+                for line in front.split(separator: "\n", omittingEmptySubsequences: true) {
+                    let trimmed = line.trimmingCharacters(in: .whitespaces)
+                    guard let colon = trimmed.firstIndex(of: ":") else { continue }
+                    let key = trimmed[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                    let value = trimmed[trimmed.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                    if key == "description" || key == "描述" {
+                        meta.description = Self.unquote(value)
+                    }
+                }
+            }
+        }
+
+        meta.body = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        return meta
+    }
+
+    /// 组装规则文件：有描述时写 frontmatter，正文置于其后。
+    static func composeRule(description: String, body: String) -> String {
+        let desc = description
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\n", with: " ")
+        let content = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !desc.isEmpty else { return content.isEmpty ? "" : content + "\n" }
+        return "---\ndescription: \(desc)\n---\n\n\(content)\n"
+    }
+
+    private static func unquote(_ value: String) -> String {
+        guard value.count >= 2, let first = value.first, let last = value.last else { return value }
+        if (first == "\"" && last == "\"") || (first == "'" && last == "'") {
+            return String(value.dropFirst().dropLast())
+        }
+        return value
+    }
+
+    /// 读取并解析某条规则文件（不存在时返回空元数据）。
+    func ruleMeta(for file: RuleFile) -> RuleMeta {
+        guard let text = try? String(contentsOfFile: file.path, encoding: .utf8) else { return RuleMeta() }
+        return Self.parseRule(text)
+    }
+
+    /// 拼接全部已启用规则的正文。
+    private func loadRulesBlock() -> String {
+        var blocks: [String] = []
+        for item in loadedRuleFiles {
+            guard let text = try? String(contentsOfFile: item.path, encoding: .utf8) else { continue }
+            // frontmatter 只用于界面展示描述，不注入模型。
+            let body = Self.parseRule(text).body
+            guard !body.isEmpty else { continue }
+
+            let clipped = body.count > Self.ruleFileCharLimit
+                ? String(body.prefix(Self.ruleFileCharLimit)) + "\n…（内容过长已截断）"
+                : body
+            blocks.append("[\(item.title) · \(item.scope)]\n\(clipped)")
+        }
+        return blocks.joined(separator: "\n\n")
+    }
+
+    // MARK: 增删改
+
+    /// 保存规则（新建或编辑）：写入 frontmatter + 正文，并自动启用。
+    @discardableResult
+    func saveRule(_ file: RuleFile, description: String, body: String) -> Bool {
+        let dir = (file.path as NSString).deletingLastPathComponent
+        do {
+            try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            try Self.composeRule(description: description, body: body)
+                .write(toFile: file.path, atomically: true, encoding: .utf8)
+            disabledRulePaths.removeAll { $0 == file.path }
+            saveSettings()
+            rulesRevision &+= 1
+            touch()
+            statusMessage = "已保存规则：\(file.title)"
+            return true
+        } catch {
+            statusMessage = "保存规则失败：\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    /// 新建规则：全局只有唯一文件；项目内按名称生成不重名文件。
+    @discardableResult
+    func createRule(scope: RuleScope, name: String, description: String, body: String) -> RuleFile? {
+        let file: RuleFile
+        switch scope {
+        case .global:
+            file = globalRuleFile
+        case .project:
+            let dir = projectRulesDir
+            guard !dir.isEmpty else {
+                statusMessage = "请先选择工作区，再新建项目规则"
+                return nil
+            }
+            let fileName = Self.uniqueRuleFileName(slug: Self.ruleSlug(name), in: dir)
+            file = RuleFile(
+                title: (fileName as NSString).deletingPathExtension,
+                scope: projectName,
+                path: (dir as NSString).appendingPathComponent(fileName)
+            )
+        }
+        return saveRule(file, description: description, body: body) ? file : nil
+    }
+
+    /// 删除规则文件，并解除停用记录。全局规则为内置唯一文件，不可删除。
+    func deleteRule(_ file: RuleFile) {
+        guard !file.isGlobal else {
+            statusMessage = "全局规则不可删除"
+            return
+        }
+        try? FileManager.default.removeItem(atPath: file.path)
+        disabledRulePaths.removeAll { $0 == file.path }
+        saveSettings()
+        rulesRevision &+= 1
+        touch()
+        statusMessage = "已删除规则：\(file.title)"
+    }
+
+    /// 把标题转成安全的文件名片段（保留字母 / 数字，其余折叠成 `-`）。
+    private static func ruleSlug(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "rule" }
+        var out = ""
+        for scalar in trimmed.unicodeScalars {
+            if CharacterSet.alphanumerics.contains(scalar) {
+                out.unicodeScalars.append(scalar)
+            } else if !out.hasSuffix("-") {
+                out.append("-")
+            }
+        }
+        out = out.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        return out.isEmpty ? "rule" : out
+    }
+
+    /// 在目录内生成不重名的 `.md` 文件名。
+    private static func uniqueRuleFileName(slug: String, in dir: String) -> String {
+        var candidate = "\(slug).md"
+        var index = 2
+        while FileManager.default.fileExists(atPath: (dir as NSString).appendingPathComponent(candidate)) {
+            candidate = "\(slug)-\(index).md"
+            index += 1
+        }
+        return candidate
+    }
+
+    /// 启停某条规则（同步落盘到设置）。
+    func setRuleEnabled(_ file: RuleFile, enabled: Bool) {
+        if enabled {
+            disabledRulePaths.removeAll { $0 == file.path }
+        } else if !disabledRulePaths.contains(file.path) {
+            disabledRulePaths.append(file.path)
+        }
+        saveSettings()
+        touch()
+    }
+
+    private static let ruleTemplate = """
+    # Hawk 全局规则
+
+    这里写跨项目通用的硬性约束，每次任务启动都会常驻注入，优先级高于记忆与技能。例如：
+
+    - 回复与代码注释统一使用中文。
+    - 改文件前必须先读原文，不要凭猜测修改。
+    - 禁止执行任何删除类命令（rm / rmdir 等）。
+    """
+
+    /// 新建规则时的正文模板。
+    static let ruleBodyTemplate = """
+    # 规则标题
+
+    - 第一条硬性约束。
+    - 第二条硬性约束。
+    """
+
+    /// 打开全局规则文件；不存在时先落一份模板，方便直接填写。
+    func openGlobalRules() {
+        let path = globalRulesPath
+        let fm = FileManager.default
+
+        if !fm.fileExists(atPath: path) {
+            try? fm.createDirectory(
+                atPath: (path as NSString).deletingLastPathComponent,
+                withIntermediateDirectories: true
+            )
+            try? Self.ruleTemplate.write(toFile: path, atomically: true, encoding: .utf8)
+        }
+
+        NSWorkspace.shared.open(URL(fileURLWithPath: path))
+        statusMessage = "已打开全局规则文件"
+    }
+
+    /// 在 Finder 中定位某个规则文件。
+    func revealRule(_ file: RuleFile) {
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: file.path)])
     }
 
@@ -2194,7 +2668,7 @@ final class AppViewModel {
 
     // MARK: - 运行
 
-    func start() {
+    func start() async {
         guard !isRunning else { return }
 
         let task = taskInput.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2229,16 +2703,10 @@ final class AppViewModel {
 
         // 保留会话历史以支持连续对话；Skill 目录每轮通过动态工具 schema 单独提供。
         // 用户明确引用上文时，在运行日志中标记为显式历史引用。
-        let fullHistory = contextHistory
         let referencesPriorAnswer = Self.referencesPriorAnswer(task)
-        let history: [ChatMessage]
-        history = fullHistory
         currentTurnHistoryPolicy = referencesPriorAnswer
             ? "保留完整历史（用户请求明确引用上文）"
             : "保留会话历史（模型根据最新请求和 Skill 指令作答）"
-        currentTurnHistoryRoundCount = history.filter { $0.role == "user" }.count
-        // 会话启动装载记忆；Skill 索引通过本轮动态工具 schema 提供。
-        let bootstrap = buildBootstrap()
 
         let safety = SafetyGuard(
             rootPath: workspace,
@@ -2305,8 +2773,15 @@ final class AppViewModel {
         isRunning = true
         statusMessage = "运行中 · \(resolvedModel)"
         runPhaseTitle = "正在理解你的需求"
-        runPhaseDetail = "已装载 \(bootstrapSummary)，正在规划执行步骤"
+        runPhaseDetail = "正在装配上下文"
         touch()
+
+        // 上下文装配：必要时先把较早的历史压成滚动摘要，再计算本轮真正带入的历史与启动装载块。
+        // 放在这里（isRunning 已置位）是为了压缩期间用户重复发送会被上面的 guard 挡住。
+        let assembled = await prepareContextForTurn(client: client)
+        let history = assembled.history
+        let bootstrap = assembled.bootstrap
+        runPhaseDetail = "已装载 \(bootstrapSummary)，正在规划执行步骤"
 
         let executor: AgentEngine.Executor = { [weak self] invocation, runID in
             guard let self else {

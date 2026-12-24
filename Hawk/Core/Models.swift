@@ -611,6 +611,10 @@ struct ConversationSession: Identifiable, Equatable, Sendable, Codable {
     /// 本会话持久化的授权路径（上传附件、手动「继续授权」授予的目录）。
     /// 落盘保存，跨轮次、跨子 Agent 长期有效，直到用户显式移除。
     var authorizedPaths: [AuthorizedItem]
+    /// 被摘要压缩折叠掉的更早历史所对应的滚动摘要（Part B 上下文压缩）。
+    var historySummary: String
+    /// 已经折叠进 `historySummary` 的历史轮数；`contextHistory` 会跳过这些轮次，避免重复带入。
+    var summarizedTurnCount: Int
 
     init(id: UUID = UUID(), title: String = "新会话", workspacePath: String = "") {
         self.id = id
@@ -621,9 +625,11 @@ struct ConversationSession: Identifiable, Equatable, Sendable, Codable {
         self.items = []
         self.agents = []
         self.authorizedPaths = []
+        self.historySummary = ""
+        self.summarizedTurnCount = 0
     }
 
-    /// 旧会话没有 `agents` / `authorizedPaths` 字段，这里按缺省处理，避免历史记录解码失败。
+    /// 旧会话没有 `agents` / `authorizedPaths` / 摘要字段，这里按缺省处理，避免历史记录解码失败。
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(UUID.self, forKey: .id)
@@ -634,6 +640,8 @@ struct ConversationSession: Identifiable, Equatable, Sendable, Codable {
         items = try container.decodeIfPresent([TranscriptItem].self, forKey: .items) ?? []
         agents = try container.decodeIfPresent([SessionAgent].self, forKey: .agents) ?? []
         authorizedPaths = try container.decodeIfPresent([AuthorizedItem].self, forKey: .authorizedPaths) ?? []
+        historySummary = try container.decodeIfPresent(String.self, forKey: .historySummary) ?? ""
+        summarizedTurnCount = try container.decodeIfPresent(Int.self, forKey: .summarizedTurnCount) ?? 0
     }
 
     /// 会话中已完成的任务轮数（用户输入条数）。
