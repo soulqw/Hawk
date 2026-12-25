@@ -116,9 +116,13 @@ struct ContentView: View {
     private var mainColumn: some View {
         GeometryReader { geo in
             VStack(spacing: 0) {
-                RunHeader(vm: vm)
-                    .layoutPriority(1)
-                Divider()
+                // 单栏时顶部状态条展示「就绪 + 工作区 + 进度」。
+                // 分屏后每个 Agent 列头已含名称 / 工作区 / 状态，再保留会与 Manager 列头重复，故隐藏。
+                if vm.session.agents.isEmpty {
+                    RunHeader(vm: vm)
+                        .layoutPriority(1)
+                    Divider()
+                }
                 // 用 GeometryReader 锁定 VStack 高度为窗口内容高度，否则 ScrollView
                 // 会拿到「无限高」提议、把内容高度泄漏出来把整列撑破（审批卡随之飞出窗口）。
                 if vm.session.agents.isEmpty {
@@ -136,7 +140,7 @@ struct ContentView: View {
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
         }
-        .navigationTitle("本地模型客户端")
+        .navigationTitle("Hawk")
     }
 
     /// 分屏舞台：Manager 一列，每个子 Agent 一列，有几个就 1:1 竖向分割几列。

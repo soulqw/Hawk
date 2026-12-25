@@ -121,7 +121,7 @@ struct TranscriptItemRow: View {
 private struct EmptyHint: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label("本地模型客户端", systemImage: "sparkles")
+            Label("Hawk", systemImage: "sparkles")
                 .font(.title3.weight(.semibold))
             Text("在左侧选择工作区，必要时打开设置，然后直接发送你的需求。")
                 .foregroundStyle(.secondary)

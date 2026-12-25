@@ -27,6 +27,8 @@ struct AppSettings: Codable, Equatable, Sendable {
     var customSkillPaths: [String] = []
     /// Skill 上传目录：导入/更新的 Skill 会复制到这里。
     var skillsLibraryPath: String = ""
+    /// 被用户停用的 Skill 路径。停用的 Skill 仍展示，但不参与模型路由与注入。
+    var disabledSkillPaths: [String] = []
     /// 上下文缓存池：最多带入多少轮历史对话。
     var contextTurnLimit: Int = 6
     /// 上下文缓存池：历史对话的总字符预算。
@@ -284,6 +286,8 @@ final class AppViewModel {
     var isRefreshingSkills = false
     var customSkillPaths: [String] = []
     var skillsLibraryPath: String = ""
+    /// 被用户停用的 Skill 路径。停用的 Skill 仍展示在面板里，但不注入给模型。
+    var disabledSkillPaths: [String] = []
     var contextTurnLimit: Int = 6
     var contextCharBudget: Int = 16000
     var autoTrimContext: Bool = true
@@ -485,6 +489,7 @@ final class AppViewModel {
             extraDangerousText: extraDangerousText,
             customSkillPaths: customSkillPaths,
             skillsLibraryPath: skillsLibraryPath,
+            disabledSkillPaths: disabledSkillPaths,
             contextTurnLimit: contextTurnLimit,
             contextCharBudget: contextCharBudget,
             autoTrimContext: autoTrimContext,
@@ -527,6 +532,7 @@ final class AppViewModel {
         extraDangerousText = saved.extraDangerousText
         customSkillPaths = saved.customSkillPaths
         skillsLibraryPath = saved.skillsLibraryPath
+        disabledSkillPaths = saved.disabledSkillPaths
         contextTurnLimit = saved.contextTurnLimit
         contextCharBudget = saved.contextCharBudget
         autoTrimContext = saved.autoTrimContext
@@ -1217,8 +1223,9 @@ final class AppViewModel {
     }
 
     /// 限制每轮向模型公开的 Skill 数量，避免工具 schema 过大。
+    /// 被用户停用的 Skill 不参与注入，也不进入模型的路由候选集。
     private var injectedSkills: [RegisteredSkill] {
-        Array(availableSkills.prefix(40))
+        Array(availableSkills.filter { isSkillEnabled($0) }.prefix(40))
     }
 
     private static func referencesPriorAnswer(_ task: String) -> Bool {
@@ -1797,6 +1804,22 @@ final class AppViewModel {
         isRefreshingSkills = false
 
         logSkillScan()
+    }
+
+    /// 某个 Skill 当前是否启用（不在停用清单里即为启用）。
+    func isSkillEnabled(_ skill: RegisteredSkill) -> Bool {
+        !disabledSkillPaths.contains(skill.path)
+    }
+
+    /// 启停某个 Skill（同步落盘到设置）。停用后该 Skill 不再注入给模型。
+    func setSkillEnabled(_ skill: RegisteredSkill, enabled: Bool) {
+        if enabled {
+            disabledSkillPaths.removeAll { $0 == skill.path }
+        } else if !disabledSkillPaths.contains(skill.path) {
+            disabledSkillPaths.append(skill.path)
+        }
+        saveSettings()
+        touch()
     }
 
     /// 技能「遍历」打点：把本次扫描命中的技能（来源 / 名称 / 路径）记录到运行日志。
