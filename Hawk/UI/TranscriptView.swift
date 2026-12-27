@@ -478,6 +478,8 @@ private struct ResultTextSegment: Identifiable {
 
     private static func isSectionTitle(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespaces)
+        // 已是 Markdown 标题（# 开头）时交回 MarkdownUI 处理，避免被包成 `**## …**` 而显示原始符号。
+        if trimmed.hasPrefix("#") { return false }
         return trimmed.hasSuffix("：") && !isBullet(trimmed)
     }
 
@@ -725,12 +727,54 @@ private struct ResultBlock: Identifiable {
                 let lines = part.components(separatedBy: "\n")
                 let language = lines.first?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let body = lines.dropFirst().joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !body.isEmpty {
+                guard !body.isEmpty else { continue }
+                // 模型经常把整段 Markdown 回答包进代码围栏（语言标签有时还是 kotlin 之类），
+                // 若围栏内容本身看起来就是 Markdown 文档，就按 Markdown 渲染，否则才当代码块。
+                // 复制走的始终是原始 text，不受这里影响。
+                if isMarkdownFence(language: language, body: body) {
+                    blocks.append(.init(kind: .text(body)))
+                } else {
                     blocks.append(.init(kind: .code(body, language: language)))
                 }
             }
         }
         return blocks.isEmpty ? [.init(kind: .text(text))] : blocks
+    }
+
+    /// 围栏内容是否应按 Markdown 渲染。
+    private static func isMarkdownFence(language: String?, body: String) -> Bool {
+        let lang = language?.lowercased() ?? ""
+        if ["markdown", "md", "mdown", "mkd"].contains(lang) { return true }
+        return looksLikeMarkdown(body)
+    }
+
+    /// 粗略判断一段文本是否像 Markdown 文档。
+    /// 只采信真正代码里几乎不会出现的信号（表格 / 加粗 / 链接 / 二级及以上标题 / 标题+列表），
+    /// 避免把 Python 的 `# 注释` 误判成 Markdown。
+    private static func looksLikeMarkdown(_ body: String) -> Bool {
+        var topHeadings = 0
+        var deepHeadings = 0
+        var hasBold = false
+        var hasTable = false
+        var hasLink = false
+        var hasBulletList = false
+
+        for rawLine in body.components(separatedBy: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty else { continue }
+
+            if line.range(of: #"^#{2,6}\s+\S"#, options: .regularExpression) != nil { deepHeadings += 1 }
+            else if line.range(of: #"^#\s+\S"#, options: .regularExpression) != nil { topHeadings += 1 }
+            if line.range(of: #"\*\*[^*\s][^*]*\*\*"#, options: .regularExpression) != nil { hasBold = true }
+            if line.hasPrefix("|"), line.hasSuffix("|"), line.contains("-") { hasTable = true }
+            if line.range(of: #"\[[^\]\s]+\]\([^)\s]+\)"#, options: .regularExpression) != nil { hasLink = true }
+            if line.range(of: #"^\s*([-*+]|\d+\.)\s+\S"#, options: .regularExpression) != nil { hasBulletList = true }
+        }
+
+        if hasTable || hasBold || hasLink { return true }
+        if deepHeadings >= 1 { return true }
+        if topHeadings >= 1 && hasBulletList { return true }
+        return false
     }
 }
 

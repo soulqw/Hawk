@@ -4,8 +4,6 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @State private var vm = AppViewModel()
     @State private var showingSettings = false
-    @State private var showingLogs = false
-    @State private var showingContext = false
     @State private var editingAgent: AgentEditTarget?
 
     var body: some View {
@@ -26,18 +24,6 @@ struct ContentView: View {
                 SettingsView(vm: vm)
             }
             .frame(width: 920, height: 660)
-        }
-        .sheet(isPresented: $showingLogs) {
-            ModalSheet(title: "运行日志", onClose: { showingLogs = false }) {
-                LogCenterView(vm: vm)
-            }
-            .frame(minWidth: 760, minHeight: 620)
-        }
-        .sheet(isPresented: $showingContext) {
-            ModalSheet(title: "上下文管理", onClose: { showingContext = false }) {
-                ContextView(vm: vm)
-            }
-            .frame(minWidth: 640, minHeight: 620)
         }
         .sheet(item: $editingAgent) { target in
             SubAgentEditorSheet(
@@ -78,37 +64,6 @@ struct ContentView: View {
                     .keyboardShortcut(".", modifiers: .command)
                     .help("中止当前任务（⌘.）")
                 }
-
-                Menu {
-                    Button {
-                        vm.chooseWorkspace()
-                    } label: {
-                        Label("选择工作区", systemImage: "folder")
-                    }
-
-                    Button {
-                        showingContext = true
-                    } label: {
-                        Label("上下文管理", systemImage: "gauge.with.dots.needle.33percent")
-                    }
-
-                    Button {
-                        showingLogs = true
-                    } label: {
-                        Label("查看日志", systemImage: "doc.text.magnifyingglass")
-                    }
-
-                    Divider()
-
-                    Button {
-                        vm.refreshModels()
-                    } label: {
-                        Label("刷新模型", systemImage: "arrow.clockwise")
-                    }
-                } label: {
-                    Label("更多", systemImage: "ellipsis.circle")
-                }
-                .help("工作区、上下文和日志入口")
             }
         }
     }

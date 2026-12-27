@@ -27,6 +27,11 @@ struct SettingsView: View {
                     sidebarRow(.hooks)
                     sidebarRow(.mcp)
                 }
+                Section("运行") {
+                    sidebarRow(.run)
+                    sidebarRow(.context)
+                    sidebarRow(.logs)
+                }
             }
             .navigationSplitViewColumnWidth(min: 190, ideal: 215, max: 260)
         } detail: {
@@ -40,10 +45,16 @@ struct SettingsView: View {
     private var detailContent: some View {
         switch category {
         case .general:
-            titledPanel("模型与运行") {
+            titledPanel("模型") {
                 Form {
                     serviceSection
                     modelsSection
+                }
+                .formStyle(.grouped)
+            }
+        case .run:
+            titledPanel("运行") {
+                Form {
                     runSection
                     workspaceSection
                     commandPolicySection
@@ -61,6 +72,10 @@ struct SettingsView: View {
             HooksView(vm: vm)
         case .mcp:
             MCPView(vm: vm)
+        case .context:
+            ContextView(vm: vm)
+        case .logs:
+            LogCenterView(vm: vm)
         case .autoRun:
             autoRunPanel
         case nil:
@@ -500,36 +515,45 @@ struct SettingsView: View {
 /// 设置左侧分类栏的条目。
 private enum SettingsCategory: String, CaseIterable, Identifiable {
     case general
+    case run
     case notification
     case rules
     case skills
     case autoRun
     case hooks
     case mcp
+    case context
+    case logs
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .general: return "模型与运行"
+        case .general: return "模型"
+        case .run: return "运行"
         case .notification: return "通知"
         case .rules: return "规则"
         case .skills: return "Skill"
         case .autoRun: return "自动放行"
         case .hooks: return "Hooks"
         case .mcp: return "MCP"
+        case .context: return "上下文"
+        case .logs: return "运行日志"
         }
     }
 
     var systemImage: String {
         switch self {
-        case .general: return "slider.horizontal.3"
+        case .general: return "cpu"
+        case .run: return "slider.horizontal.3"
         case .notification: return "bell.badge"
         case .rules: return "checklist"
         case .skills: return "sparkles.rectangle.stack"
         case .autoRun: return "checkmark.shield"
         case .hooks: return "bolt.circle"
         case .mcp: return "puzzlepiece.extension"
+        case .context: return "gauge.with.dots.needle.33percent"
+        case .logs: return "doc.text.magnifyingglass"
         }
     }
 }
